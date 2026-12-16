@@ -52,6 +52,8 @@ Reserved labels, unless an exact grant overrides them: `www`, `admin`, `api`, `m
 
 Hostnames are stored lowercase, without a trailing dot.
 
+A name under `base_domain` is accepted once the grant allows it. A name outside that zone is a custom hostname. After the grant check, and only when `public_ips` is not empty, DNS for that hostname must include one of those addresses. The lookup runs on bind, not on each visitor connection. An empty `public_ips` skips the lookup so a development server can use names that do not resolve.
+
 ## Database
 
 The schema is one SQL file and uses types both engines accept. Flags and timestamps are text. Placeholders are written as `$1`, `$2`, and rewritten to `?1`, `?2` for SQLite.
@@ -67,6 +69,8 @@ SQLite runs in WAL mode with foreign keys and a 5 second busy timeout. The Postg
 `echom-server cert` writes a development CA and a leaf signed by that CA. The leaf has the base domain and `*.base` as subject alternative names. The client trusts `ca.pem`.
 
 When `[acme]` is set, `serve` obtains `cert_file` from that directory before it listens. A name starting with `*.` is authorized with DNS-01 through the configured acme-dns endpoint. Every other name is authorized with HTTP-01 on `http_listen`, which is a separate plain HTTP socket and is open only while the certificate is being issued. The TLS splice does not read those requests. The account key is stored under `data_dir` and is not logged. A certificate that expires within 14 days is renewed the next time the process starts.
+
+Binding a custom hostname while `[acme]` is set issues an exact HTTP-01 certificate into `{data_dir}/custom-certs/{hostname}/` and adds it to the SNI map. The handshake picks that certificate when the client name matches, and otherwise presents `cert_file`. Certificates already on disk are loaded at startup. Issuance is serialized so two binds do not share one HTTP-01 listener. The server does not request a wildcard certificate for a custom zone.
 
 ## Limits
 

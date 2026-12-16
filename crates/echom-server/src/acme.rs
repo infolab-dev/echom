@@ -293,6 +293,7 @@ pub async fn ensure(config: &Config) -> anyhow::Result<()> {
         Some(dns) => {
             issue(
                 acme,
+                &acme.names,
                 &account,
                 dns,
                 &http,
@@ -304,6 +305,7 @@ pub async fn ensure(config: &Config) -> anyhow::Result<()> {
         None => {
             issue(
                 acme,
+                &acme.names,
                 &account,
                 &NoDns,
                 &http,
@@ -315,8 +317,40 @@ pub async fn ensure(config: &Config) -> anyhow::Result<()> {
     }
 }
 
+/// Issue one exact hostname into its own files, without replacing the base certificate.
+pub(crate) async fn issue_exact(
+    acme: &AcmeConfig,
+    hostname: &str,
+    account_path: &Path,
+    cert_file: &Path,
+    key_file: &Path,
+) -> anyhow::Result<()> {
+    let names = vec![hostname.to_string()];
+    let http = Arc::new(Http01::default());
+    let _guard = match acme.http_listen {
+        Some(addr) => Some(http.serve(addr).await?),
+        None => None,
+    };
+    match &acme.dns {
+        Some(dns) => issue(acme, &names, account_path, dns, &http, cert_file, key_file).await,
+        None => {
+            issue(
+                acme,
+                &names,
+                account_path,
+                &NoDns,
+                &http,
+                cert_file,
+                key_file,
+            )
+            .await
+        }
+    }
+}
+
 async fn issue(
     acme: &AcmeConfig,
+    names: &[String],
     account_path: &Path,
     dns: &impl Dns01,
     http: &Http01,
@@ -326,8 +360,7 @@ async fn issue(
     let mut order = open_account(&acme.directory, &acme.contact, account_path)
         .await?
         .new_order(&NewOrder::new(
-            &acme
-                .names
+            &names
                 .iter()
                 .map(|name| Identifier::Dns(name.clone()))
                 .collect::<Vec<_>>(),
@@ -475,7 +508,7 @@ fn host_name(value: &str) -> String {
     without_port.trim_end_matches('.').to_ascii_lowercase()
 }
 
-fn certificate_is_current(cert_file: &Path, key_file: &Path) -> bool {
+pub(crate) fn certificate_is_current(cert_file: &Path, key_file: &Path) -> bool {
     if !key_file.is_file() {
         return false;
     }

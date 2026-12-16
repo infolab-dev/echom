@@ -21,9 +21,22 @@ pub struct IssuedCerts {
 /// The agent trusts `ca.pem`. The server uses `cert.pem` and `key.pem`.
 /// Production installs should replace these with a publicly trusted wildcard.
 pub fn write_dev_cert(domain: &str, out_dir: &Path) -> anyhow::Result<IssuedCerts> {
+    write_dev_cert_with(domain, &[], out_dir)
+}
+
+/// Like [`write_dev_cert`], and also puts `extra` names on the leaf.
+pub fn write_dev_cert_with(
+    domain: &str,
+    extra: &[&str],
+    out_dir: &Path,
+) -> anyhow::Result<IssuedCerts> {
     let domain = normalize_hostname(domain).map_err(anyhow::Error::msg)?;
     if !domain.contains('.') {
         anyhow::bail!("domain needs at least two labels");
+    }
+    let mut names = vec![domain.clone(), format!("*.{domain}")];
+    for name in extra {
+        names.push(normalize_hostname(name).map_err(anyhow::Error::msg)?);
     }
     fs::create_dir_all(out_dir)
         .with_context(|| format!("failed to create {}", out_dir.display()))?;
@@ -41,7 +54,7 @@ pub fn write_dev_cert(domain: &str, out_dir: &Path) -> anyhow::Result<IssuedCert
     let ca_cert = ca_params.self_signed(&ca_key)?;
 
     let server_key = KeyPair::generate()?;
-    let mut server_params = CertificateParams::new(vec![domain.clone(), format!("*.{domain}")])?;
+    let mut server_params = CertificateParams::new(names)?;
     server_params.is_ca = IsCa::NoCa;
     server_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];

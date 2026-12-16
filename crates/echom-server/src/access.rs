@@ -74,6 +74,28 @@ pub fn suffix_pattern(hostname: &str) -> Option<String> {
     Some(format!("*.{parent}"))
 }
 
+/// True when `hostname` is the base domain or a name under it.
+pub fn under_base(hostname: &str, base_domain: &str) -> bool {
+    hostname == base_domain || hostname.ends_with(&format!(".{base_domain}"))
+}
+
+/// A custom hostname must resolve to one of the server's public addresses.
+///
+/// An empty expected list skips the check, which is how local development works.
+pub fn dns_points_here(
+    found: &[std::net::IpAddr],
+    expected: &[std::net::IpAddr],
+) -> Result<(), &'static str> {
+    if expected.is_empty() {
+        return Ok(());
+    }
+    if found.iter().any(|ip| expected.contains(ip)) {
+        Ok(())
+    } else {
+        Err("hostname does not point at this server")
+    }
+}
+
 /// Single label when `hostname` is `{label}.{base_domain}`.
 pub fn base_label<'a>(hostname: &'a str, base_domain: &str) -> Option<&'a str> {
     let suffix = hostname.strip_suffix(base_domain)?;
@@ -194,6 +216,21 @@ mod tests {
         assert_eq!(suffix_pattern(nested).as_deref(), Some("*.b.example.com"));
         let err = decide_bind(nested, "echom.test", "user", false, None, None).unwrap_err();
         assert_eq!(err, "hostname is not granted to this user");
+    }
+
+    #[test]
+    fn custom_name_must_resolve_to_a_public_address() {
+        use std::net::{IpAddr, Ipv4Addr};
+        let here = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+        let elsewhere = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8));
+        dns_points_here(&[here], &[here]).unwrap();
+        assert_eq!(
+            dns_points_here(&[elsewhere], &[here]).unwrap_err(),
+            "hostname does not point at this server"
+        );
+        dns_points_here(&[elsewhere], &[]).unwrap();
+        assert!(!under_base("app.example.com", "echom.test"));
+        assert!(under_base("app.echom.test", "echom.test"));
     }
 
     #[test]

@@ -17,6 +17,7 @@ Examples: [`examples/server.toml`](../examples/server.toml), [`examples/client.t
 | `key_file` | yes | PEM private key for `cert_file` |
 | `database_url` | no | SQLite or PostgreSQL URL. Default is `sqlite://{data_dir}/echom.db` |
 | `grace_secs` | no | How long a released hostname stays with its last user. Default 20 |
+| `public_ips` | no | Addresses a hostname outside `base_domain` must resolve to before it can be bound. Empty skips the check |
 | `admin_token` | no | When set, the base-domain apex serves the admin UI. Omit it to leave the apex as `no tunnel` |
 | `acme` | no | Table that makes `serve` obtain `cert_file` from an ACME directory. See below |
 
@@ -60,6 +61,8 @@ fulldomain = "registration-id.acme.example"
 
 `serve` requests a certificate when `cert_file` is missing or expires within 14 days, writes it, and then listens with that file. The next renewal happens the next time the process starts.
 
+A hostname outside `base_domain` is a custom name. The grant is checked first. When `public_ips` is set, at least one address from DNS must be in that list. When `[acme]` is set, the bind then requests an HTTP-01 certificate for that exact hostname and stores it under `{data_dir}/custom-certs/{hostname}/`. That file does not replace `cert_file`. Later connections present it for that SNI and keep the base certificate for every other name. `http_listen` must be reachable by the CA for the new name. A one-label grant `*.example.com` does not by itself request a wildcard certificate.
+
 ## Client
 
 `echom` reads `--config`, or `~/.config/echom/config.toml` when that file exists. Command-line flags override the file.
@@ -81,6 +84,7 @@ When `server` is a hostname, `tls_name` defaults to that hostname. Connecting to
 Visitors resolve the public hostname to the VPS, then open TLS on `listen`.
 
 - Ephemeral names and grants under the base domain need an `A` or `AAAA` record for the apex and for `*.base_domain`.
-- A grant such as `app.example.com` or `*.example.com` needs records for those names as well, and the server certificate must include them.
+- A grant such as `app.example.com` or `*.example.com` needs an `A` or `AAAA` record for each hostname a user will bind. `public_ips` is the list of addresses those records must contain. Leave it empty to skip the check, which is what a development server does.
+- With `[acme]`, binding `app.example.com` requests a certificate for that name. Without `[acme]`, `cert_file` must already include it.
 
 The server does not update DNS.

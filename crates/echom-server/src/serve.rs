@@ -1,3 +1,5 @@
+use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,9 +12,10 @@ use tracing::{debug, info, warn};
 
 use echom_proto::{tune_tcp, ALPN_AGENT};
 
-use crate::config::Config;
+use crate::config::{AcmeConfig, Config};
 use crate::router::Router;
 use crate::store::Store;
+use crate::tls::CertSet;
 use crate::{agent, public, tls};
 
 const MAX_CONNECTIONS: usize = 4096;
@@ -26,6 +29,11 @@ pub struct App {
     pub store: Store,
     pub router: Router,
     pub admin_token: Option<String>,
+    pub public_ips: Vec<IpAddr>,
+    pub acme: Option<AcmeConfig>,
+    pub data_dir: PathBuf,
+    pub certs: CertSet,
+    pub(crate) issuing: Arc<tokio::sync::Mutex<()>>,
     pub shutdown: CancellationToken,
     permits: Arc<Semaphore>,
 }
@@ -47,10 +55,22 @@ impl App {
             store,
             router,
             admin_token: Some("secret".to_string()),
+            public_ips: Vec::new(),
+            acme: None,
+            data_dir: std::env::temp_dir(),
+            certs: test_certs(),
+            issuing: Arc::new(tokio::sync::Mutex::new(())),
             shutdown: CancellationToken::new(),
             permits: Arc::new(Semaphore::new(1)),
         }
     }
+}
+
+#[cfg(test)]
+fn test_certs() -> CertSet {
+    let dir = std::env::temp_dir().join(format!("echom-admin-test-{}", uuid::Uuid::new_v4()));
+    let issued = crate::cert::write_dev_cert("echom.test", &dir).expect("dev cert");
+    CertSet::open(&issued.cert_pem, &issued.key_pem).expect("cert set")
 }
 
 impl ServerHandle {
@@ -71,7 +91,9 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
     store.migrate().await?;
     // ACME runs before the listener. A public connection never waits on it.
     crate::acme::ensure(&config).await?;
-    let acceptor = tls::acceptor(&config.cert_file, &config.key_file)?;
+    let certs = tls::CertSet::open(&config.cert_file, &config.key_file)?;
+    certs.load_cached(&config.data_dir.join("custom-certs"))?;
+    let acceptor = certs.acceptor()?;
     let listener = TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("failed to listen on {}", config.listen))?;
@@ -84,6 +106,11 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
         store,
         router: Router::default(),
         admin_token: config.admin_token.clone(),
+        public_ips: config.public_ips.clone(),
+        acme: config.acme.clone(),
+        data_dir: config.data_dir.clone(),
+        certs,
+        issuing: Arc::new(tokio::sync::Mutex::new(())),
         shutdown: shutdown.clone(),
         permits: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
     };

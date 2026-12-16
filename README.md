@@ -56,7 +56,7 @@ With no `--domain`, the server mints one label under the base domain, for exampl
 echom http 3000 --domain app.echom.test
 ```
 
-Point DNS at the VPS before anyone else can open the URL. An `A` (or `AAAA`) record for the base domain and for `*.base` covers ephemeral names and names under that zone. A granted name on another zone needs its own record, and the certificate in `cert_file` must include that name. Browsers check the certificate against the hostname.
+Point DNS at the VPS before anyone else can open the URL. An `A` (or `AAAA`) record for the base domain and for `*.base` covers ephemeral names and names under that zone. A granted name on another zone needs its own record. Set `public_ips` to the addresses that record must contain. With `[acme]`, binding that hostname requests a certificate for it. Without `[acme]`, `cert_file` must already include the name. Browsers check the certificate against the hostname.
 
 ## Admin commands
 

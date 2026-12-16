@@ -1,6 +1,6 @@
 use std::fmt;
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -18,6 +18,9 @@ pub struct Config {
     pub cert_file: PathBuf,
     pub key_file: PathBuf,
     pub grace: Duration,
+    /// Addresses a custom hostname must resolve to before it can be bound.
+    /// Empty skips the check.
+    pub public_ips: Vec<IpAddr>,
     /// When set, the base-domain apex serves the admin UI instead of a tunnel.
     pub admin_token: Option<String>,
     /// When set, `serve` obtains `cert_file` from this ACME directory if it is missing or near expiry.
@@ -73,6 +76,8 @@ struct FileConfig {
     #[serde(default)]
     grace_secs: Option<u64>,
     #[serde(default)]
+    public_ips: Vec<String>,
+    #[serde(default)]
     admin_token: Option<String>,
     #[serde(default)]
     acme: Option<FileAcme>,
@@ -127,6 +132,13 @@ impl Config {
         if !is_supported_database(&database_url) {
             bail!("database_url must start with sqlite: or postgres:// or postgresql://");
         }
+        let mut public_ips = Vec::with_capacity(file.public_ips.len());
+        for ip in &file.public_ips {
+            public_ips.push(
+                ip.parse::<IpAddr>()
+                    .with_context(|| format!("invalid public_ips entry {ip}"))?,
+            );
+        }
         let admin_token = file.admin_token.filter(|token| !token.is_empty());
         let acme = match file.acme {
             Some(acme) => Some(parse_acme(acme)?),
@@ -140,6 +152,7 @@ impl Config {
             cert_file,
             key_file,
             grace: Duration::from_secs(file.grace_secs.unwrap_or(20)),
+            public_ips,
             admin_token,
             acme,
         })

@@ -7,10 +7,10 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::server::TlsStream;
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
-use tracing::info;
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::access::{decide_bind, normalize_hostname, suffix_pattern};
+use crate::access::{decide_bind, dns_points_here, normalize_hostname, suffix_pattern, under_base};
 use crate::router::Route;
 use crate::serve::App;
 
@@ -206,6 +206,14 @@ async fn bind(app: &App, mux: &Mux, request: &BindRequest<'_>) -> anyhow::Result
     ) {
         return Ok(err(request.request_id, message));
     }
+    if !under_base(&hostname, &app.base_domain) {
+        if let Err(message) = check_custom_dns(app, &hostname).await {
+            return Ok(err(request.request_id, message));
+        }
+        if let Err(message) = ensure_custom_certificate(app, &hostname).await {
+            return Ok(err(request.request_id, &message));
+        }
+    }
     let route = Route {
         user_id: request.user_id.to_string(),
         session_id: request.session_id.to_string(),
@@ -254,6 +262,55 @@ fn random_label() -> String {
             LABEL_ALPHABET[index] as char
         })
         .collect()
+}
+
+async fn check_custom_dns(app: &App, hostname: &str) -> Result<(), &'static str> {
+    if app.public_ips.is_empty() {
+        return Ok(());
+    }
+    let found = match lookup_ips(hostname).await {
+        Ok(ips) => ips,
+        Err(err) => {
+            debug!(%err, %hostname, "custom hostname lookup failed");
+            return Err("could not resolve hostname");
+        }
+    };
+    dns_points_here(&found, &app.public_ips)
+}
+
+async fn lookup_ips(hostname: &str) -> anyhow::Result<Vec<std::net::IpAddr>> {
+    let mut ips = Vec::new();
+    for addr in tokio::net::lookup_host((hostname, 443)).await? {
+        let ip = addr.ip();
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+    Ok(ips)
+}
+
+async fn ensure_custom_certificate(app: &App, hostname: &str) -> Result<(), String> {
+    let Some(acme) = &app.acme else {
+        return Ok(());
+    };
+    if acme.http_listen.is_none() {
+        return Err("acme.http_listen is required for a custom hostname".to_string());
+    }
+    let dir = app.data_dir.join("custom-certs").join(hostname);
+    let cert = dir.join("cert.pem");
+    let key = dir.join("key.pem");
+    let _guard = app.issuing.lock().await;
+    if !crate::acme::certificate_is_current(&cert, &key) {
+        let account = app.data_dir.join("acme").join("account.json");
+        if let Err(err) = crate::acme::issue_exact(acme, hostname, &account, &cert, &key).await {
+            warn!(%err, %hostname, "custom certificate failed");
+            return Err("could not issue a certificate for this hostname".to_string());
+        }
+    }
+    app.certs.insert(hostname, &cert, &key).map_err(|err| {
+        warn!(%err, %hostname, "custom certificate could not be loaded");
+        "could not load the certificate".to_string()
+    })
 }
 
 pub fn public_url(hostname: &str, port: u16) -> String {

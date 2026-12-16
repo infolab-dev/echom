@@ -875,6 +875,7 @@ async fn staging_ca_issues_a_wildcard_by_dns01_and_an_exact_name_by_http01() {
     };
     issue(
         &acme,
+        &acme.names,
         &dir.path().join("account.json"),
         dns.as_ref(),
         http.as_ref(),
