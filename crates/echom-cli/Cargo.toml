@@ -1,0 +1,38 @@
+[package]
+name = "echom-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "echom tunnel client"
+publish = false
+
+[lib]
+name = "echom_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "echom"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+echom-proto.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+serde.workspace = true
+socket2.workspace = true
+toml = "0.8"
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+echom-server = { path = "../echom-server" }
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

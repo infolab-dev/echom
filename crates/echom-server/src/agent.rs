@@ -1,0 +1,272 @@
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+use echom_proto::{read_msg, write_msg, ClientMsg, Mux, ServerMsg, PROTOCOL_VERSION};
+use rand::Rng;
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_rustls::server::TlsStream;
+use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
+use tracing::info;
+use uuid::Uuid;
+
+use crate::access::{decide_bind, normalize_hostname, suffix_pattern};
+use crate::router::Route;
+use crate::serve::App;
+
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+const LABEL_ALPHABET: &[u8] = b"abcdefghjkmnpqrstvwxyz23456789";
+
+pub async fn handle(tls: TlsStream<TcpStream>, app: App) -> anyhow::Result<()> {
+    let parts = Mux::start(tls.compat(), echom_proto::Mode::Server);
+    let driver = parts.driver;
+    let mux = parts.mux;
+    let incoming = parts.incoming;
+
+    let result = session(&app, mux, incoming).await;
+    driver.abort();
+    result
+}
+
+async fn session(app: &App, mux: Mux, mut incoming: echom_proto::Incoming) -> anyhow::Result<()> {
+    let control = timeout(HELLO_TIMEOUT, incoming.recv())
+        .await
+        .context("timed out waiting for the agent control stream")?
+        .context("agent closed before opening a control stream")?;
+    // The agent should not open more streams. Drain them so a stray stream
+    // cannot sit unread.
+    tokio::spawn(async move {
+        let mut incoming = incoming;
+        while incoming.recv().await.is_some() {}
+    });
+
+    let mut control = control.compat();
+    let hello: ClientMsg = timeout(HELLO_TIMEOUT, read_msg(&mut control))
+        .await
+        .context("timed out waiting for hello")??;
+    let ClientMsg::Hello {
+        version,
+        token,
+        agent_id,
+    } = hello
+    else {
+        write_msg(
+            &mut control,
+            &ServerMsg::HelloErr {
+                message: "expected hello".to_string(),
+            },
+        )
+        .await?;
+        anyhow::bail!("agent did not send hello");
+    };
+    if version != PROTOCOL_VERSION {
+        write_msg(
+            &mut control,
+            &ServerMsg::HelloErr {
+                message: format!("unsupported protocol version {version}"),
+            },
+        )
+        .await?;
+        anyhow::bail!("unsupported protocol version {version}");
+    }
+    let principal = match app.store.authenticate(&token).await? {
+        Some(principal) => principal,
+        None => {
+            write_msg(
+                &mut control,
+                &ServerMsg::HelloErr {
+                    message: "authentication failed".to_string(),
+                },
+            )
+            .await?;
+            anyhow::bail!("agent authentication failed");
+        }
+    };
+    let session_id = Uuid::new_v4().to_string();
+    info!(
+        session = %session_id,
+        user = %principal.user_name,
+        %agent_id,
+        "agent connected"
+    );
+    write_msg(
+        &mut control,
+        &ServerMsg::HelloOk {
+            session_id: session_id.clone(),
+            base_domain: app.base_domain.clone(),
+        },
+    )
+    .await?;
+
+    let ended = loop {
+        let msg = tokio::select! {
+            _ = app.shutdown.cancelled() => break Ok(()),
+            msg = read_msg::<_, ClientMsg>(&mut control) => msg,
+        };
+        let msg = match msg {
+            Ok(msg) => msg,
+            Err(echom_proto::ProtoError::Closed) => break Ok(()),
+            Err(err) => break Err(err.into()),
+        };
+        match msg {
+            ClientMsg::Ping => {
+                write_msg(&mut control, &ServerMsg::Pong).await?;
+            }
+            ClientMsg::Bind {
+                request_id,
+                tunnel_id,
+                hostname,
+                local_host,
+                local_port,
+            } => {
+                let response = bind(
+                    app,
+                    &mux,
+                    &BindRequest {
+                        session_id: &session_id,
+                        user_id: &principal.user_id,
+                        ephemeral: principal.ephemeral,
+                        request_id: &request_id,
+                        tunnel_id: &tunnel_id,
+                        hostname: hostname.as_deref(),
+                        local_host: &local_host,
+                        local_port,
+                    },
+                )
+                .await?;
+                write_msg(&mut control, &response).await?;
+            }
+            ClientMsg::Unbind { tunnel_id } => {
+                app.router.release(&session_id, &tunnel_id);
+                write_msg(&mut control, &ServerMsg::UnbindOk { tunnel_id }).await?;
+            }
+            ClientMsg::Hello { .. } => {
+                write_msg(
+                    &mut control,
+                    &ServerMsg::HelloErr {
+                        message: "session already started".to_string(),
+                    },
+                )
+                .await?;
+            }
+        }
+    };
+    app.router
+        .drain_session(&session_id, Instant::now(), app.grace);
+    info!(session = %session_id, user = %principal.user_name, "agent disconnected");
+    ended
+}
+
+struct BindRequest<'a> {
+    session_id: &'a str,
+    user_id: &'a str,
+    ephemeral: bool,
+    request_id: &'a str,
+    tunnel_id: &'a str,
+    hostname: Option<&'a str>,
+    local_host: &'a str,
+    local_port: u16,
+}
+
+async fn bind(app: &App, mux: &Mux, request: &BindRequest<'_>) -> anyhow::Result<ServerMsg> {
+    if request.tunnel_id.is_empty()
+        || request.tunnel_id.len() > 64
+        || !request
+            .tunnel_id
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic())
+    {
+        return Ok(err(request.request_id, "invalid tunnel id"));
+    }
+    if request.local_port == 0 || request.local_host.is_empty() || request.local_host.len() > 255 {
+        return Ok(err(request.request_id, "invalid local address"));
+    }
+    let hostname = match request.hostname {
+        Some(hostname) => match normalize_hostname(hostname) {
+            Ok(hostname) => hostname,
+            Err(message) => return Ok(err(request.request_id, message)),
+        },
+        None => match allocate_ephemeral(app, request.ephemeral).await? {
+            Ok(hostname) => hostname,
+            Err(message) => return Ok(err(request.request_id, message)),
+        },
+    };
+    let exact_owner = app.store.grant_owner(&hostname).await?;
+    let suffix_owner = match suffix_pattern(&hostname) {
+        Some(pattern) => app.store.grant_owner(&pattern).await?,
+        None => None,
+    };
+    if let Err(message) = decide_bind(
+        &hostname,
+        &app.base_domain,
+        request.user_id,
+        request.ephemeral,
+        exact_owner.as_deref(),
+        suffix_owner.as_deref(),
+    ) {
+        return Ok(err(request.request_id, message));
+    }
+    let route = Route {
+        user_id: request.user_id.to_string(),
+        session_id: request.session_id.to_string(),
+        tunnel_id: request.tunnel_id.to_string(),
+        local_display: format!("{}:{}", request.local_host, request.local_port),
+        mux: mux.clone(),
+    };
+    if app.router.insert(&hostname, route, Instant::now()).is_err() {
+        return Ok(err(request.request_id, "hostname is in use"));
+    }
+    let public_url = public_url(&hostname, app.public_port);
+    info!(%hostname, %public_url, session_id = request.session_id, "tunnel bound");
+    Ok(ServerMsg::BindOk {
+        request_id: request.request_id.to_string(),
+        tunnel_id: request.tunnel_id.to_string(),
+        hostname,
+        public_url,
+    })
+}
+
+async fn allocate_ephemeral(
+    app: &App,
+    ephemeral: bool,
+) -> anyhow::Result<Result<String, &'static str>> {
+    if !ephemeral {
+        return Ok(Err("this user cannot mint ephemeral hostnames"));
+    }
+    for _ in 0..8 {
+        let hostname = format!("{}.{}", random_label(), app.base_domain);
+        if app.store.grant_owner(&hostname).await?.is_some() {
+            continue;
+        }
+        if app.router.lookup(&hostname, Instant::now()).is_some() {
+            continue;
+        }
+        return Ok(Ok(hostname));
+    }
+    Ok(Err("could not allocate a hostname"))
+}
+
+fn random_label() -> String {
+    let mut rng = rand::thread_rng();
+    (0..8)
+        .map(|_| {
+            let index = rng.gen_range(0..LABEL_ALPHABET.len());
+            LABEL_ALPHABET[index] as char
+        })
+        .collect()
+}
+
+pub fn public_url(hostname: &str, port: u16) -> String {
+    if port == 443 {
+        format!("https://{hostname}")
+    } else {
+        format!("https://{hostname}:{port}")
+    }
+}
+
+fn err(request_id: &str, message: &str) -> ServerMsg {
+    ServerMsg::BindErr {
+        request_id: request_id.to_string(),
+        message: message.to_string(),
+    }
+}

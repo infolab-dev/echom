@@ -1,0 +1,131 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+use echom_proto::{tune_tcp, ALPN_AGENT};
+
+use crate::config::Config;
+use crate::router::Router;
+use crate::store::Store;
+use crate::{agent, public, tls};
+
+const MAX_CONNECTIONS: usize = 4096;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone)]
+pub struct App {
+    pub base_domain: String,
+    pub public_port: u16,
+    pub grace: Duration,
+    pub store: Store,
+    pub router: Router,
+    pub shutdown: CancellationToken,
+    permits: Arc<Semaphore>,
+}
+
+pub struct ServerHandle {
+    pub local_addr: std::net::SocketAddr,
+    shutdown: CancellationToken,
+    task: JoinHandle<anyhow::Result<()>>,
+}
+
+impl ServerHandle {
+    pub async fn shutdown(self) -> anyhow::Result<()> {
+        self.shutdown.cancel();
+        match self.task.await {
+            Ok(result) => result,
+            Err(err) => Err(anyhow::anyhow!("server task stopped: {err}")),
+        }
+    }
+}
+
+pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
+    tokio::fs::create_dir_all(&config.data_dir)
+        .await
+        .with_context(|| format!("failed to create {}", config.data_dir.display()))?;
+    let store = Store::open(&config.database_url).await?;
+    store.migrate().await?;
+    let acceptor = tls::acceptor(&config.cert_file, &config.key_file)?;
+    let listener = TcpListener::bind(config.listen)
+        .await
+        .with_context(|| format!("failed to listen on {}", config.listen))?;
+    let local_addr = listener.local_addr()?;
+    let shutdown = CancellationToken::new();
+    let app = App {
+        base_domain: config.base_domain.clone(),
+        public_port: local_addr.port(),
+        grace: config.grace,
+        store,
+        router: Router::default(),
+        shutdown: shutdown.clone(),
+        permits: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+    };
+    info!(
+        listen = %local_addr,
+        base_domain = %config.base_domain,
+        database = config.database_kind(),
+        "echom server listening"
+    );
+    let task = tokio::spawn(async move { run(listener, acceptor, app).await });
+    Ok(ServerHandle {
+        local_addr,
+        shutdown,
+        task,
+    })
+}
+
+async fn run(
+    listener: TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+    app: App,
+) -> anyhow::Result<()> {
+    loop {
+        tokio::select! {
+            _ = app.shutdown.cancelled() => return Ok(()),
+            accepted = listener.accept() => {
+                let (socket, peer) = accepted.context("accept failed")?;
+                if let Err(err) = tune_tcp(&socket) {
+                    debug!(%err, "failed to tune accepted socket");
+                }
+                let permit = match app.permits.clone().try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        warn!("connection limit reached; dropping a connection");
+                        continue;
+                    }
+                };
+                let acceptor = acceptor.clone();
+                let app = app.clone();
+                tokio::spawn(async move {
+                    let _permit: OwnedSemaphorePermit = permit;
+                    if let Err(err) = accept_one(acceptor, socket, app).await {
+                        debug!(%peer, %err, "connection ended");
+                    }
+                });
+            }
+        }
+    }
+}
+
+async fn accept_one(
+    acceptor: tokio_rustls::TlsAcceptor,
+    socket: tokio::net::TcpStream,
+    app: App,
+) -> anyhow::Result<()> {
+    let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(socket))
+        .await
+        .context("TLS handshake timed out")?
+        .context("TLS handshake failed")?;
+    let alpn = tls.get_ref().1.alpn_protocol().map(|value| value.to_vec());
+    if alpn.as_deref() == Some(ALPN_AGENT) {
+        agent::handle(tls, app).await
+    } else {
+        public::handle(tls, app).await
+    }
+}

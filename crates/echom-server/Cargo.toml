@@ -1,0 +1,40 @@
+[package]
+name = "echom-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "echom tunnel server"
+publish = false
+
+[lib]
+name = "echom_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "echom-server"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+echom-proto.workspace = true
+futures.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+serde.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+toml = "0.8"
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

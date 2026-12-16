@@ -1,0 +1,20 @@
+//! echom tunnel server.
+//!
+//! The process terminates TLS, authenticates agents, and splices each public
+//! connection onto a Yamux stream. SQLite is the default control-plane store.
+//! PostgreSQL is selected by `database_url` at startup. Neither is consulted
+//! while a request is being copied.
+
+mod agent;
+mod public;
+mod tls;
+
+pub mod access;
+pub mod cert;
+pub mod config;
+pub mod router;
+pub mod serve;
+pub mod store;
+
+pub use config::Config;
+pub use serve::{start, ServerHandle};

@@ -1,0 +1,63 @@
+use std::time::Duration;
+
+use echom_proto::{read_ack, write_preamble};
+use tokio::io::{copy_bidirectional, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_rustls::server::TlsStream;
+use tokio_util::compat::FuturesAsyncReadCompatExt;
+use tracing::debug;
+
+use crate::serve::App;
+
+const ACK_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub async fn handle(mut tls: TlsStream<TcpStream>, app: App) -> anyhow::Result<()> {
+    let sni = tls
+        .get_ref()
+        .1
+        .server_name()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let Some(route) = app.router.lookup(&sni, std::time::Instant::now()) else {
+        write_http(&mut tls, 404, "Not Found", "no tunnel\n").await?;
+        return Ok(());
+    };
+
+    let opened = route.mux.open_stream().await;
+    let mut remote = match opened {
+        Ok(stream) => stream.compat(),
+        Err(err) => {
+            debug!(%err, %sni, "failed to open tunnel stream");
+            write_http(&mut tls, 502, "Bad Gateway", "tunnel unavailable\n").await?;
+            return Ok(());
+        }
+    };
+    if let Err(err) = write_preamble(&mut remote, &route.tunnel_id).await {
+        debug!(%err, %sni, "failed to write tunnel preamble");
+        write_http(&mut tls, 502, "Bad Gateway", "tunnel unavailable\n").await?;
+        return Ok(());
+    }
+    let ack = timeout(ACK_TIMEOUT, read_ack(&mut remote)).await;
+    if !matches!(ack, Ok(Ok(true))) {
+        write_http(&mut tls, 502, "Bad Gateway", "upstream unavailable\n").await?;
+        return Ok(());
+    }
+    let _ = copy_bidirectional(&mut tls, &mut remote).await;
+    Ok(())
+}
+
+async fn write_http(
+    stream: &mut TlsStream<TcpStream>,
+    status: u16,
+    reason: &str,
+    body: &str,
+) -> anyhow::Result<()> {
+    let bytes = format!(
+        "HTTP/1.1 {status} {reason}\r\nServer: echom\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(bytes.as_bytes()).await?;
+    let _ = stream.shutdown().await;
+    Ok(())
+}

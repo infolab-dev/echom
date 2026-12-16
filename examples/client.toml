@@ -1,0 +1,10 @@
+# Default location: ~/.config/echom/config.toml
+# Flags on the command line override these values.
+
+server = "127.0.0.1:8443"
+# Required when `server` is an IP, because the certificate name is not the IP.
+tls_name = "echom.test"
+token = "ehm_replace_me"
+# Path is relative to this file. Trust the development CA, or a real CA.
+ca_file = "ca.pem"
+# insecure = true

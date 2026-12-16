@@ -1,0 +1,48 @@
+# AGENTS.md
+
+Guidance for coding agents working in this repository. Docs, CLI help, errors, and code comments are English.
+
+## What this is
+
+echom is a self-hosted tunnel. `echom-server` terminates TLS on one port. `echom http PORT` publishes a local TCP port as HTTPS. The public edge copies bytes. It does not parse HTTP and does not offer HTTP/2.
+
+## Invariants
+
+- A public request never waits on SQLite or PostgreSQL. The database is used when an agent connects or binds a name.
+- The server never tells the agent which address to dial. The data preamble carries only a tunnel id the agent already created.
+- Keep the Yamux driver alive after the opener is dropped. An outbound stream is announced on its first write, so open and the first write must run concurrently with accept.
+- An exact grant wins over `*.zone`. A wildcard covers one label. The base-domain apex is never a tunnel. Reserved labels can be overridden only by an exact grant.
+- Store agent tokens as SHA-256. The `ehm_` value is shown once.
+- SQLite is the default. `database_url` may be `postgres://` or `postgresql://`. SQL is written with `$1` placeholders and rewritten for SQLite. Flags and timestamps stay TEXT.
+- Do not log or persist visitor request bodies.
+
+## Layout
+
+- `crates/echom-proto` — control frames, data preamble, Yamux driver
+- `crates/echom-server` — listener, store, grants, router, admin CLI
+- `crates/echom-cli` — `echom http`
+- `docs/` — architecture and configuration
+
+## Checks
+
+```sh
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+`ECHOM_TEST_POSTGRES` opts into the PostgreSQL store test. CI does not set it.
+
+## Build order
+
+Shipped: workspace, `echom/1`, HTTP and WebSocket splice, tokens, ephemeral names, file certificates, SQLite and PostgreSQL, CLI admin.
+
+Next, in order:
+
+1. Admin UI for users, tokens, grants, and live sessions. Another user's token must still be unable to bind a name it does not own.
+2. ACME against a staging CA: DNS-01 for the base wildcard, HTTP-01 for an exact hostname.
+3. Custom domains, including a one-label `*.zone` grant, with the neighboring user rejected.
+4. Local inspector on `127.0.0.1:4040`. Captured requests stay on the developer machine.
+5. QUIC with the same frames, plus a published latency and memory measurement.
+
+Do not start a later step by widening the hot path. QUIC and raw TCP tunnels wait until the admin and certificates are in place.

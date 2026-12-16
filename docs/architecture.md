@@ -1,0 +1,71 @@
+# Architecture
+
+echom is one Rust process on the server and one Rust process on the developer machine. The database is consulted when an agent connects or binds a name. A public request never waits on SQLite or PostgreSQL.
+
+## Processes
+
+| Binary | Role |
+| --- | --- |
+| `echom-server` | TLS listener, hostname map, control-plane store, admin CLI |
+| `echom` | Agent. Opens one session and forwards a local TCP port |
+
+Crates:
+
+- `echom-proto` — frames and the Yamux driver
+- `echom-server` — listener, store, grants, router
+- `echom-cli` — config and `echom http`
+
+## Public edge
+
+The server listens on one TCP port. After the TLS handshake it looks at ALPN:
+
+- `echom/1` is an agent.
+- `http/1.1` is a visitor.
+
+HTTP/2 is not offered. The edge does not speak HTTP. It looks up the client SNI in an in-memory map, opens one multiplexed stream to that agent, writes a short preamble, waits for an ack, and then copies bytes in both directions. WebSocket and SSE are ordinary bytes on that connection, so the local server handles them itself.
+
+Unknown names get `404` with the body `no tunnel`. A failed stream or ack gets `502`.
+
+## Agent session
+
+The agent connects with TLS and ALPN `echom/1`, then opens one Yamux control stream. Control frames are a big-endian length and a JSON body, at most 64 KiB.
+
+The first message is `hello` with protocol version 1 and the token. The server answers `hello_ok` with a session id and the base domain, or `hello_err`.
+
+`bind` asks for a hostname, or for a random one when the hostname is omitted. The agent chooses the tunnel id and remembers which local host and port that id means. The server never sends a dial address. On success the server answers `bind_ok` with the public URL.
+
+Each visitor causes the server to open a new Yamux stream. The preamble is version, kind, and the tunnel id. The agent acks and then copies bytes to the local port it stored for that id. Dropping the session removes its routes. The same user can bind the name again during the grace window. Another user cannot until that window ends. The default grace is 20 seconds.
+
+TCP sockets use `TCP_NODELAY` and a 30 second keepalive.
+
+## Who may bind a name
+
+The decision is, in order:
+
+1. The base domain itself is never a tunnel.
+2. An exact grant wins, including over a reserved label. The grant owner must be this user.
+3. Otherwise a wildcard `*.parent` covers exactly one label (`app.example.com`, not `a.b.example.com`). The owner must be this user.
+4. Otherwise a single label under the base domain is allowed when the user may mint ephemeral names and the label is not reserved.
+5. Otherwise the bind is rejected.
+
+Reserved labels, unless an exact grant overrides them: `www`, `admin`, `api`, `mail`, `ftp`, `ns1`, `ns2`, `smtp`, `imap`, `pop`, `autoconfig`.
+
+Hostnames are stored lowercase, without a trailing dot.
+
+## Database
+
+The schema is one SQL file and uses types both engines accept. Flags and timestamps are text. Placeholders are written as `$1`, `$2`, and rewritten to `?1`, `?2` for SQLite.
+
+Tables: `users`, `tokens`, `grants`, `schema_migrations`.
+
+A token is `ehm_` plus 32 random bytes, hex encoded. The store keeps SHA-256 only. Revocation sets `revoked_at`.
+
+SQLite runs in WAL mode with foreign keys and a 5 second busy timeout. The PostgreSQL pool is small on purpose: the control plane is not the hot path. Set `ECHOM_TEST_POSTGRES` to a database URL to run the PostgreSQL store test. CI runs the SQLite test only.
+
+## Certificates
+
+`echom-server cert` writes a development CA and a leaf signed by that CA. The leaf has the base domain and `*.base` as subject alternative names. The client trusts `ca.pem`. A production install replaces `cert_file` and `key_file` with a certificate that covers every public name you intend to serve. ACME is not implemented.
+
+## Limits
+
+One server accepts at most 4096 public and agent handshakes in flight, via a semaphore. Hello, bind, and the data-stream ack each time out after 10 seconds.

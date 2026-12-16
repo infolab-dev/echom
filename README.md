@@ -1,0 +1,117 @@
+# echom
+
+echom exposes a local HTTP port on a public HTTPS URL. You run the server on a VPS. A developer runs `echom http PORT` and gets a URL on your domain.
+
+This repository is the first slice: the tunnel, both databases, and a command-line admin. The web panel, ACME, QUIC, and TCP tunnels are not in this version.
+
+## What you get
+
+- One process, `echom-server`, terminates TLS and splices each public connection to the agent.
+- One client, `echom`, dials the server and forwards a local TCP port.
+- SQLite by default. Set `database_url` to PostgreSQL when you install the server.
+- Hostnames are granted per user: an exact name, a one-label wildcard such as `*.example.com`, or a random label under the base domain.
+
+Public traffic is HTTP/1.1, including WebSocket and SSE. The server does not parse the request. It copies bytes after the TLS handshake, so the local server speaks HTTP/1.1 to its usual clients.
+
+## Install
+
+Rust stable is enough. The workspace builds two binaries:
+
+```sh
+cargo build --release
+```
+
+`target/release/echom-server` stays on the VPS. `target/release/echom` is what developers run.
+
+## Quick start
+
+Use a name you can point at the machine, or `echom.test` with a hosts entry while you try it locally.
+
+```sh
+cargo build --release
+./target/release/echom-server cert --domain echom.test --out certs
+```
+
+That writes `certs/ca.pem`, `certs/cert.pem`, and `certs/key.pem`. The leaf covers `echom.test` and `*.echom.test`. Copy [`examples/server.toml`](examples/server.toml) next to those paths and edit `base_domain` if you changed it.
+
+```sh
+./target/release/echom-server user --config examples/server.toml add alice
+./target/release/echom-server token --config examples/server.toml create --user alice --name laptop
+./target/release/echom-server serve --config examples/server.toml
+```
+
+The token is printed once and starts with `ehm_`. Only its SHA-256 hash is stored.
+
+On the developer machine, trust `ca.pem` and save [`examples/client.toml`](examples/client.toml) as `~/.config/echom/config.toml`. Then:
+
+```sh
+echom http 3000
+```
+
+With no `--domain`, the server mints one label under the base domain, for example `https://k7h2mq9c.echom.test:8443`. To hold a stable name, grant it first:
+
+```sh
+./target/release/echom-server grant --config examples/server.toml add --user alice --domain app.echom.test
+echom http 3000 --domain app.echom.test
+```
+
+Point DNS at the VPS before anyone else can open the URL. An `A` (or `AAAA`) record for the base domain and for `*.base` covers ephemeral names and names under that zone. A granted name on another zone needs its own record, and the certificate in `cert_file` must include that name. Browsers check the certificate against the hostname.
+
+## Admin commands
+
+Every admin command except `cert` takes `--config`.
+
+```text
+echom-server serve --config server.toml
+echom-server cert --domain echom.test --out certs
+echom-server user --config server.toml add alice
+echom-server user --config server.toml add alice --no-ephemeral
+echom-server user --config server.toml list
+echom-server user --config server.toml ephemeral alice true
+echom-server token --config server.toml create --user alice --name laptop
+echom-server token --config server.toml list --user alice
+echom-server token --config server.toml revoke TOKEN_ID
+echom-server grant --config server.toml add --user alice --domain app.echom.test
+echom-server grant --config server.toml add --user alice --domain '*.example.com'
+echom-server grant --config server.toml list
+echom-server grant --config server.toml remove app.echom.test
+```
+
+Quote wildcards so the shell does not expand them.
+
+## Client
+
+```text
+echom http PORT [--host 127.0.0.1] [--domain NAME]
+                [--server HOST:PORT] [--token TOKEN]
+                [--tls-name NAME] [--ca-file ca.pem] [--insecure]
+                [--config path]
+```
+
+`--tls-name` is required when `--server` is an IP, because the certificate is issued to a DNS name. `--insecure` skips verification. Prefer the CA file.
+
+## Not in this version
+
+- Web admin. Users, tokens, and grants are the CLI above.
+- ACME. Bring a certificate, or use `echom-server cert` for development.
+- HTTP/2 on the public edge. Offering it would break the byte splice.
+- QUIC, raw TCP tunnels, and a local request inspector.
+
+## Development
+
+```sh
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Set `ECHOM_TEST_POSTGRES` to a database URL to run the PostgreSQL store test as well. Agent and contributor conventions are in [AGENTS.md](AGENTS.md).
+
+## Further reading
+
+- [Architecture](docs/architecture.md)
+- [Configuration](docs/configuration.md)
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).
