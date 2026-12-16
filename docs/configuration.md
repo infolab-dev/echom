@@ -17,6 +17,8 @@ Examples: [`examples/server.toml`](../examples/server.toml), [`examples/client.t
 | `key_file` | yes | PEM private key for `cert_file` |
 | `database_url` | no | SQLite or PostgreSQL URL. Default is `sqlite://{data_dir}/echom.db` |
 | `grace_secs` | no | How long a released hostname stays with its last user. Default 20 |
+| `admin_token` | no | When set, the base-domain apex serves the admin UI. Omit it to leave the apex as `no tunnel` |
+| `acme` | no | Table that makes `serve` obtain `cert_file` from an ACME directory. See below |
 
 `database_url` must start with `sqlite:`, `postgres://`, or `postgresql://`.
 
@@ -32,7 +34,31 @@ An absolute SQLite path needs three slashes: the `sqlite://` scheme plus the abs
 
 `user`, `token`, and `grant` read the same file so they open the same database as `serve`.
 
-The certificate must cover every hostname visitors will open. `echom-server cert --domain NAME --out DIR` writes a CA and a leaf for `NAME` and `*.NAME`. That is for development. On a VPS, put a publicly trusted certificate in `cert_file` and `key_file`.
+`admin_token` is a bearer secret for the panel at `https://{base_domain}/`. Send it as `Authorization: Bearer …`. The panel can create users, show a new agent token once, grant names, and list live sessions. Tunnel hostnames are unchanged: they still copy bytes and do not serve the panel.
+
+The certificate must cover every hostname visitors will open. `echom-server cert --domain NAME --out DIR` writes a CA and a leaf for `NAME` and `*.NAME`. That is for development. On a VPS, either put a publicly trusted certificate in `cert_file` and `key_file`, or let `[acme]` write those files.
+
+## ACME
+
+```toml
+[acme]
+directory = "https://acme-staging-v02.api.letsencrypt.org/directory"
+contact = "mailto:admin@example.com"
+http_listen = "0.0.0.0:80"
+names = ["echom.example", "*.echom.example", "app.example.com"]
+
+[acme.dns]
+api = "http://127.0.0.1:8088"
+username = "from-the-acme-dns-registration"
+password = "from-the-acme-dns-registration"
+fulldomain = "registration-id.acme.example"
+```
+
+`directory` is the ACME directory URL. Start with the Let's Encrypt staging directory. `contact` is a `mailto:` address. `names` are the subject alternative names. A name that starts with `*.` uses DNS-01 and requires `acme.dns`. Any other name uses HTTP-01. `http_listen` defaults to `0.0.0.0:80` when an exact name is present, and the CA must be able to open that port for `/.well-known/acme-challenge/`. The listener closes after the certificate is saved.
+
+`acme.dns` is an [acme-dns](https://github.com/joohoi/acme-dns) registration. Publish a CNAME from `_acme-challenge.{zone}` to `fulldomain` before the first request. The account key is written to `{data_dir}/acme/account.json` and is shown once in that file, not in the log. Keep the config file private: it contains the acme-dns password.
+
+`serve` requests a certificate when `cert_file` is missing or expires within 14 days, writes it, and then listens with that file. The next renewal happens the next time the process starts.
 
 ## Client
 

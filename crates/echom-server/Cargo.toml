@@ -17,7 +17,14 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+axum = "0.8"
+base64 = "0.22"
 clap.workspace = true
+http-body-util = "0.1"
+httparse = "1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "service", "tokio"] }
+instant-acme = { version = "=0.8.4", default-features = false, features = ["hyper-rustls", "rcgen", "ring"] }
 echom-proto.workspace = true
 futures.workspace = true
 rand.workspace = true
@@ -25,7 +32,9 @@ rcgen.workspace = true
 rustls.workspace = true
 rustls-pemfile.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
+x509-parser = "0.16"
 sqlx.workspace = true
 toml = "0.8"
 tokio.workspace = true
@@ -34,7 +43,11 @@ tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+webpki-roots.workspace = true
 
 [dev-dependencies]
+ring = "0.17"
 tempfile = "3"
+time = { version = "0.3", features = ["std"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+tower = { version = "0.5", features = ["util"] }

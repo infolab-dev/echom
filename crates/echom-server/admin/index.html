@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>echom</title>
+  <style>
+    :root { color-scheme: light dark; font-family: ui-sans-serif, system-ui, sans-serif; }
+    body { margin: 0 auto; max-width: 52rem; padding: 1.5rem; line-height: 1.4; }
+    h1 { font-size: 1.4rem; }
+    h2 { font-size: 1rem; margin-top: 1.6rem; }
+    form, .row { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin: 0.5rem 0; }
+    input, button { font: inherit; padding: 0.35rem 0.5rem; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; padding: 0.3rem 0.4rem; border-bottom: 1px solid #8884; vertical-align: top; }
+    code { font-family: ui-monospace, monospace; }
+    .error { color: #b00020; }
+    .secret { word-break: break-all; }
+    #app[hidden], #login[hidden] { display: none; }
+  </style>
+</head>
+<body>
+  <h1>echom</h1>
+  <form id="login">
+    <input id="token" type="password" autocomplete="current-password" placeholder="Admin token" required>
+    <button>Open</button>
+    <span id="login-error" class="error"></span>
+  </form>
+  <div id="app" hidden>
+    <p>Base domain <code id="domain"></code></p>
+    <h2>Live sessions</h2>
+    <table><thead><tr><th>Hostname</th><th>User</th><th>Local</th><th>State</th></tr></thead><tbody id="sessions"></tbody></table>
+    <h2>Users</h2>
+    <form id="add-user">
+      <input name="name" placeholder="name" required>
+      <label><input name="ephemeral" type="checkbox" checked> ephemeral</label>
+      <button>Add user</button>
+    </form>
+    <table><thead><tr><th>Name</th><th>Ephemeral</th><th></th></tr></thead><tbody id="users"></tbody></table>
+    <h2>Token</h2>
+    <form id="add-token">
+      <input name="user" placeholder="user" required>
+      <input name="name" placeholder="token name" required>
+      <button>Create</button>
+    </form>
+    <p id="issued" class="secret"></p>
+    <h2>Grants</h2>
+    <form id="add-grant">
+      <input name="user" placeholder="user" required>
+      <input name="domain" placeholder="app.example.com or *.example.com" required>
+      <button>Grant</button>
+    </form>
+    <table><thead><tr><th>Pattern</th><th>User</th><th></th></tr></thead><tbody id="grants"></tbody></table>
+    <p id="work-error" class="error"></p>
+  </div>
+  <script>
+    const tokenKey = "echom-admin-token";
+    const login = document.querySelector("#login");
+    const app = document.querySelector("#app");
+    let token = sessionStorage.getItem(tokenKey) || "";
+
+    async function api(path, options = {}) {
+      const headers = new Headers(options.headers || {});
+      if (token) headers.set("Authorization", "Bearer " + token);
+      if (options.body) headers.set("Content-Type", "application/json");
+      const response = await fetch(path, { ...options, headers });
+      const text = await response.text();
+      const body = text ? JSON.parse(text) : null;
+      if (!response.ok) throw new Error((body && body.error) || response.statusText);
+      return body;
+    }
+
+    function row(cells) {
+      const tr = document.createElement("tr");
+      for (const cell of cells) {
+        const td = document.createElement("td");
+        if (cell instanceof Node) td.append(cell);
+        else td.textContent = cell;
+        tr.append(td);
+      }
+      return tr;
+    }
+
+    function button(label, action) {
+      const element = document.createElement("button");
+      element.type = "button";
+      element.textContent = label;
+      element.addEventListener("click", action);
+      return element;
+    }
+
+    async function refresh() {
+      document.querySelector("#work-error").textContent = "";
+      const [sessions, users, grants] = await Promise.all([
+        api("/api/sessions"),
+        api("/api/users"),
+        api("/api/grants"),
+      ]);
+      document.querySelector("#domain").textContent = sessions.base_domain;
+      const sessionBody = document.querySelector("#sessions");
+      sessionBody.replaceChildren(...sessions.sessions.map((item) =>
+        row([item.hostname, item.user, item.local, item.live ? "live" : "grace"])));
+      const userBody = document.querySelector("#users");
+      userBody.replaceChildren(...users.users.map((user) => row([
+        user.name,
+        user.ephemeral ? "yes" : "no",
+        button(user.ephemeral ? "Disable ephemeral" : "Allow ephemeral", async () => {
+          await api("/api/users/" + encodeURIComponent(user.name) + "/ephemeral", {
+            method: "POST",
+            body: JSON.stringify({ enabled: !user.ephemeral }),
+          });
+          await refresh();
+        }),
+      ])));
+      const grantBody = document.querySelector("#grants");
+      grantBody.replaceChildren(...grants.grants.map((grant) => row([
+        grant.pattern,
+        grant.user,
+        button("Remove", async () => {
+          await api("/api/grants/remove", { method: "POST", body: JSON.stringify({ domain: grant.pattern }) });
+          await refresh();
+        }),
+      ])));
+    }
+
+    async function openApp() {
+      await api("/api/login", { method: "POST", body: JSON.stringify({ token }) });
+      sessionStorage.setItem(tokenKey, token);
+      login.hidden = true;
+      app.hidden = false;
+      await refresh();
+    }
+
+    login.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      token = document.querySelector("#token").value;
+      try { await openApp(); }
+      catch (error) { document.querySelector("#login-error").textContent = error.message; }
+    });
+
+    for (const form of document.querySelectorAll("#app form")) {
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const data = Object.fromEntries(new FormData(form));
+        try {
+          if (form.id === "add-user") {
+            await api("/api/users", { method: "POST", body: JSON.stringify({ name: data.name, ephemeral: data.ephemeral === "on" }) });
+          } else if (form.id === "add-token") {
+            const issued = await api("/api/users/" + encodeURIComponent(data.user) + "/tokens", {
+              method: "POST",
+              body: JSON.stringify({ name: data.name }),
+            });
+            document.querySelector("#issued").textContent = issued.token;
+          } else if (form.id === "add-grant") {
+            await api("/api/grants", { method: "POST", body: JSON.stringify({ user: data.user, domain: data.domain }) });
+          }
+          form.reset();
+          await refresh();
+        } catch (error) {
+          document.querySelector("#work-error").textContent = error.message;
+        }
+      });
+    }
+
+    if (token) openApp().catch(() => { token = ""; sessionStorage.removeItem(tokenKey); });
+  </script>
+</body>
+</html>

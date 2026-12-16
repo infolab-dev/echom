@@ -2,7 +2,7 @@
 
 echom exposes a local HTTP port on a public HTTPS URL. You run the server on a VPS. A developer runs `echom http PORT` and gets a URL on your domain.
 
-This repository is the first slice: the tunnel, both databases, and a command-line admin. The web panel, ACME, QUIC, and TCP tunnels are not in this version.
+This repository is the tunnel, both databases, the admin panel, and ACME issuance. QUIC and TCP tunnels are not in this version.
 
 ## What you get
 
@@ -10,6 +10,7 @@ This repository is the first slice: the tunnel, both databases, and a command-li
 - One client, `echom`, dials the server and forwards a local TCP port.
 - SQLite by default. Set `database_url` to PostgreSQL when you install the server.
 - Hostnames are granted per user: an exact name, a one-label wildcard such as `*.example.com`, or a random label under the base domain.
+- Set `admin_token` and the base-domain apex serves a panel for users, tokens, grants, and live sessions.
 
 Public traffic is HTTP/1.1, including WebSocket and SSE. The server does not parse the request. It copies bytes after the TLS handshake, so the local server speaks HTTP/1.1 to its usual clients.
 
@@ -90,10 +91,18 @@ echom http PORT [--host 127.0.0.1] [--domain NAME]
 
 `--tls-name` is required when `--server` is an IP, because the certificate is issued to a DNS name. `--insecure` skips verification. Prefer the CA file.
 
+## Admin panel
+
+When `admin_token` is set, `https://{base_domain}/` is the panel. Other hostnames stay tunnels. The token is sent as `Authorization: Bearer`. It is not an agent token and cannot bind a hostname.
+
+The same actions are available from the CLI, which does not need `admin_token`.
+
+## Certificates
+
+`echom-server cert` writes a private CA for local experiments. To have the server request a certificate itself, add an `[acme]` table. A `*.` name is proven with DNS-01. An exact name is proven with HTTP-01 on port 80 while the certificate is issued. The staging Let's Encrypt directory is the one to try first. Details are in [Configuration](docs/configuration.md).
+
 ## Not in this version
 
-- Web admin. Users, tokens, and grants are the CLI above.
-- ACME. Bring a certificate, or use `echom-server cert` for development.
 - HTTP/2 on the public edge. Offering it would break the byte splice.
 - QUIC, raw TCP tunnels, and a local request inspector.
 

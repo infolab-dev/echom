@@ -34,6 +34,15 @@ pub struct Router {
 #[derive(Debug)]
 pub struct HostInUse;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedRoute {
+    pub hostname: String,
+    pub user_id: String,
+    pub session_id: String,
+    pub local_display: String,
+    pub live: bool,
+}
+
 impl Router {
     pub fn insert(&self, hostname: &str, route: Route, now: Instant) -> Result<(), HostInUse> {
         let mut map = self.inner.lock().expect("router lock");
@@ -52,6 +61,23 @@ impl Router {
             },
         );
         Ok(())
+    }
+
+    pub fn list(&self, now: Instant) -> Vec<ListedRoute> {
+        let mut map = self.inner.lock().expect("router lock");
+        gc(&mut map, now);
+        let mut rows: Vec<_> = map
+            .iter()
+            .map(|(hostname, entry)| ListedRoute {
+                hostname: hostname.clone(),
+                user_id: entry.route.user_id.clone(),
+                session_id: entry.route.session_id.clone(),
+                local_display: entry.route.local_display.clone(),
+                live: entry.live,
+            })
+            .collect();
+        rows.sort_by(|left, right| left.hostname.cmp(&right.hostname));
+        rows
     }
 
     pub fn lookup(&self, hostname: &str, now: Instant) -> Option<Route> {

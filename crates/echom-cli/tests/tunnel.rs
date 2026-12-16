@@ -23,6 +23,8 @@ async fn http_and_websocket_bytes_reach_localhost() {
         cert_file: certs.cert_pem,
         key_file: certs.key_pem,
         grace: Duration::from_secs(20),
+        admin_token: None,
+        acme: None,
     };
     let store = Store::open(&config.database_url).await.unwrap();
     store.migrate().await.unwrap();

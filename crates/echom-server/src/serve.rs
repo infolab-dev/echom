@@ -25,6 +25,7 @@ pub struct App {
     pub grace: Duration,
     pub store: Store,
     pub router: Router,
+    pub admin_token: Option<String>,
     pub shutdown: CancellationToken,
     permits: Arc<Semaphore>,
 }
@@ -33,6 +34,23 @@ pub struct ServerHandle {
     pub local_addr: std::net::SocketAddr,
     shutdown: CancellationToken,
     task: JoinHandle<anyhow::Result<()>>,
+}
+
+impl App {
+    /// In-memory app used by the admin API tests.
+    #[cfg(test)]
+    pub(crate) fn for_admin_tests(store: Store, router: Router) -> Self {
+        Self {
+            base_domain: "echom.test".to_string(),
+            public_port: 443,
+            grace: Duration::from_secs(20),
+            store,
+            router,
+            admin_token: Some("secret".to_string()),
+            shutdown: CancellationToken::new(),
+            permits: Arc::new(Semaphore::new(1)),
+        }
+    }
 }
 
 impl ServerHandle {
@@ -51,6 +69,8 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
         .with_context(|| format!("failed to create {}", config.data_dir.display()))?;
     let store = Store::open(&config.database_url).await?;
     store.migrate().await?;
+    // ACME runs before the listener. A public connection never waits on it.
+    crate::acme::ensure(&config).await?;
     let acceptor = tls::acceptor(&config.cert_file, &config.key_file)?;
     let listener = TcpListener::bind(config.listen)
         .await
@@ -63,6 +83,7 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
         grace: config.grace,
         store,
         router: Router::default(),
+        admin_token: config.admin_token.clone(),
         shutdown: shutdown.clone(),
         permits: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
     };

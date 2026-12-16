@@ -19,6 +19,9 @@ pub async fn handle(mut tls: TlsStream<TcpStream>, app: App) -> anyhow::Result<(
         .server_name()
         .unwrap_or("")
         .to_ascii_lowercase();
+    if app.admin_token.is_some() && sni == app.base_domain {
+        return crate::admin::serve(tls, app).await;
+    }
     let Some(route) = app.router.lookup(&sni, std::time::Instant::now()) else {
         write_http(&mut tls, 404, "Not Found", "no tunnel\n").await?;
         return Ok(());

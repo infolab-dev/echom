@@ -35,14 +35,12 @@ cargo test --workspace
 
 ## Build order
 
-Shipped: workspace, `echom/1`, HTTP and WebSocket splice, tokens, ephemeral names, file certificates, SQLite and PostgreSQL, CLI admin.
+Shipped: workspace, `echom/1`, HTTP and WebSocket splice, tokens, ephemeral names, file certificates, SQLite and PostgreSQL, CLI admin, the apex admin panel (`admin_token`), and ACME (DNS-01 for `*.` names, HTTP-01 for exact names).
 
 Next, in order:
 
-1. Admin UI for users, tokens, grants, and live sessions. Another user's token must still be unable to bind a name it does not own.
-2. ACME against a staging CA: DNS-01 for the base wildcard, HTTP-01 for an exact hostname.
-3. Custom domains, including a one-label `*.zone` grant, with the neighboring user rejected.
-4. Local inspector on `127.0.0.1:4040`. Captured requests stay on the developer machine.
-5. QUIC with the same frames, plus a published latency and memory measurement.
+1. Custom domains, including a one-label `*.zone` grant, with the neighboring user rejected.
+2. Local inspector on `127.0.0.1:4040`. Captured requests stay on the developer machine.
+3. QUIC with the same frames, plus a published latency and memory measurement.
 
 Do not start a later step by widening the hot path. QUIC and raw TCP tunnels wait until the admin and certificates are in place.

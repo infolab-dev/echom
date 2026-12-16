@@ -63,7 +63,7 @@ pub fn write_dev_cert(domain: &str, out_dir: &Path) -> anyhow::Result<IssuedCert
     })
 }
 
-fn write_secret(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+pub(crate) fn write_secret(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]

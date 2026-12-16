@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -6,7 +7,7 @@ use std::time::Duration;
 use anyhow::{bail, Context};
 use serde::Deserialize;
 
-use crate::access::require_base_domain;
+use crate::access::{parse_grant_pattern, require_base_domain};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -17,9 +18,50 @@ pub struct Config {
     pub cert_file: PathBuf,
     pub key_file: PathBuf,
     pub grace: Duration,
+    /// When set, the base-domain apex serves the admin UI instead of a tunnel.
+    pub admin_token: Option<String>,
+    /// When set, `serve` obtains `cert_file` from this ACME directory if it is missing or near expiry.
+    pub acme: Option<AcmeConfig>,
 }
 
-#[derive(Debug, Deserialize)]
+/// ACME account and the names to put on the certificate.
+///
+/// A name that starts with `*.` is authorized with DNS-01. Any other name is
+/// authorized with HTTP-01 on `http_listen`.
+#[derive(Clone)]
+pub struct AcmeConfig {
+    pub directory: String,
+    pub contact: String,
+    pub http_listen: Option<SocketAddr>,
+    pub names: Vec<String>,
+    pub dns: Option<AcmeDns>,
+}
+
+/// acme-dns registration used for DNS-01.
+///
+/// The API keeps the TXT records. `_acme-challenge` for each DNS name must be a
+/// CNAME to `fulldomain`.
+#[derive(Clone)]
+pub struct AcmeDns {
+    pub api: String,
+    pub username: String,
+    pub password: String,
+    pub fulldomain: String,
+}
+
+impl fmt::Debug for AcmeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcmeConfig")
+            .field("directory", &self.directory)
+            .field("contact", &self.contact)
+            .field("http_listen", &self.http_listen)
+            .field("names", &self.names)
+            .field("dns", &self.dns.as_ref().map(|dns| dns.fulldomain.as_str()))
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
 struct FileConfig {
     listen: String,
     base_domain: String,
@@ -30,6 +72,29 @@ struct FileConfig {
     key_file: String,
     #[serde(default)]
     grace_secs: Option<u64>,
+    #[serde(default)]
+    admin_token: Option<String>,
+    #[serde(default)]
+    acme: Option<FileAcme>,
+}
+
+#[derive(Deserialize)]
+struct FileAcme {
+    directory: String,
+    contact: String,
+    #[serde(default)]
+    http_listen: Option<String>,
+    names: Vec<String>,
+    #[serde(default)]
+    dns: Option<FileAcmeDns>,
+}
+
+#[derive(Deserialize)]
+struct FileAcmeDns {
+    api: String,
+    username: String,
+    password: String,
+    fulldomain: String,
 }
 
 impl Config {
@@ -62,6 +127,11 @@ impl Config {
         if !is_supported_database(&database_url) {
             bail!("database_url must start with sqlite: or postgres:// or postgresql://");
         }
+        let admin_token = file.admin_token.filter(|token| !token.is_empty());
+        let acme = match file.acme {
+            Some(acme) => Some(parse_acme(acme)?),
+            None => None,
+        };
         Ok(Self {
             listen,
             base_domain,
@@ -70,6 +140,8 @@ impl Config {
             cert_file,
             key_file,
             grace: Duration::from_secs(file.grace_secs.unwrap_or(20)),
+            admin_token,
+            acme,
         })
     }
 
@@ -92,6 +164,74 @@ pub fn is_supported_database(url: &str) -> bool {
 
 pub fn sqlite_url(path: &Path) -> String {
     format!("sqlite://{}", path.display())
+}
+
+fn parse_acme(file: FileAcme) -> anyhow::Result<AcmeConfig> {
+    let directory = file.directory.trim().to_string();
+    if !(directory.starts_with("https://") || directory.starts_with("http://")) {
+        bail!("acme.directory must start with https:// or http://");
+    }
+    let contact = file.contact.trim().to_string();
+    if !contact.starts_with("mailto:") || !contact.contains('@') {
+        bail!("acme.contact must be a mailto: address");
+    }
+    if file.names.is_empty() {
+        bail!("acme.names must list at least one hostname");
+    }
+    let mut names = Vec::with_capacity(file.names.len());
+    let mut needs_http = false;
+    let mut needs_dns = false;
+    for name in &file.names {
+        let pattern = parse_grant_pattern(name).map_err(anyhow::Error::msg)?;
+        if pattern.starts_with("*.") {
+            needs_dns = true;
+        } else {
+            needs_http = true;
+        }
+        if !names.contains(&pattern) {
+            names.push(pattern);
+        }
+    }
+    let dns = match file.dns {
+        Some(dns) => {
+            let api = dns.api.trim().trim_end_matches('/').to_string();
+            if !api.starts_with("http://") && !api.starts_with("https://") {
+                bail!("acme.dns.api must be an http:// or https:// URL");
+            }
+            if dns.username.is_empty() || dns.password.is_empty() || dns.fulldomain.is_empty() {
+                bail!("acme.dns needs username, password, and fulldomain");
+            }
+            Some(AcmeDns {
+                api,
+                username: dns.username,
+                password: dns.password,
+                fulldomain: dns
+                    .fulldomain
+                    .trim()
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase(),
+            })
+        }
+        None if needs_dns => bail!("acme.dns is required when a name starts with *."),
+        None => None,
+    };
+    let http_listen = if needs_http {
+        let listen = file.http_listen.as_deref().unwrap_or("0.0.0.0:80");
+        Some(
+            listen
+                .parse()
+                .with_context(|| format!("invalid acme.http_listen {listen}"))?,
+        )
+    } else {
+        None
+    };
+    Ok(AcmeConfig {
+        directory,
+        contact,
+        http_listen,
+        names,
+        dns,
+    })
 }
 
 fn resolve(base: &Path, value: &str) -> PathBuf {

@@ -64,7 +64,9 @@ SQLite runs in WAL mode with foreign keys and a 5 second busy timeout. The Postg
 
 ## Certificates
 
-`echom-server cert` writes a development CA and a leaf signed by that CA. The leaf has the base domain and `*.base` as subject alternative names. The client trusts `ca.pem`. A production install replaces `cert_file` and `key_file` with a certificate that covers every public name you intend to serve. ACME is not implemented.
+`echom-server cert` writes a development CA and a leaf signed by that CA. The leaf has the base domain and `*.base` as subject alternative names. The client trusts `ca.pem`.
+
+When `[acme]` is set, `serve` obtains `cert_file` from that directory before it listens. A name starting with `*.` is authorized with DNS-01 through the configured acme-dns endpoint. Every other name is authorized with HTTP-01 on `http_listen`, which is a separate plain HTTP socket and is open only while the certificate is being issued. The TLS splice does not read those requests. The account key is stored under `data_dir` and is not logged. A certificate that expires within 14 days is renewed the next time the process starts.
 
 ## Limits
 

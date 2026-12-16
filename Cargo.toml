@@ -19,7 +19,7 @@ clap = { version = "4", features = ["derive"] }
 echom-proto = { path = "crates/echom-proto" }
 futures = "0.3"
 rand = "0.8"
-rcgen = "0.13"
+rcgen = { version = "0.13", features = ["x509-parser"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
