@@ -5,16 +5,19 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use anyhow::Context;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
-use rustls::ServerConfig;
+use rustls::{
+    ClientConfig, DigitallySignedStruct, Error as TlsError, ServerConfig, SignatureScheme,
+};
 use tokio_rustls::TlsAcceptor;
 use x509_parser::certificate::X509Certificate;
 use x509_parser::extensions::GeneralName;
 use x509_parser::prelude::FromDer;
 
-use echom_proto::{ALPN_AGENT, ALPN_HTTP};
+use echom_proto::{ALPN_AGENT, ALPN_HTTP, ALPN_PEER};
 
 /// Default certificate plus exact certificates for custom hostnames.
 ///
@@ -115,8 +118,30 @@ impl CertSet {
             .context("TLS provider does not support the default protocol versions")?
             .with_no_client_auth()
             .with_cert_resolver(self.inner.clone());
-        config.alpn_protocols = vec![ALPN_AGENT.to_vec(), ALPN_HTTP.to_vec()];
+        config.alpn_protocols = vec![ALPN_AGENT.to_vec(), ALPN_PEER.to_vec(), ALPN_HTTP.to_vec()];
         Ok(TlsAcceptor::from(Arc::new(config)))
+    }
+
+    /// Client that accepts only this process's own leaf certificate.
+    ///
+    /// Both servers of one deployment present the same `cert_file`. The peer
+    /// must sign the handshake with that key. Public roots are not consulted.
+    pub fn peer_client_config(&self) -> anyhow::Result<Arc<ClientConfig>> {
+        let leaf = self
+            .inner
+            .default
+            .cert
+            .first()
+            .context("server certificate is empty")?
+            .clone();
+        let mut config = ClientConfig::builder_with_provider(ring_provider())
+            .with_safe_default_protocol_versions()
+            .context("TLS provider does not support the default protocol versions")?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinnedLeaf::new(leaf)))
+            .with_no_client_auth();
+        config.alpn_protocols = vec![ALPN_PEER.to_vec()];
+        Ok(Arc::new(config))
     }
 
     /// Certificate resolver for the agent QUIC listener.
@@ -207,6 +232,70 @@ fn load_key(path: &Path) -> anyhow::Result<PrivateKeyDer<'static>> {
     rustls_pemfile::private_key(&mut reader)
         .context("failed to parse private key")?
         .context("private key file is empty")
+}
+
+#[derive(Debug)]
+struct PinnedLeaf {
+    leaf: CertificateDer<'static>,
+}
+
+impl PinnedLeaf {
+    fn new(leaf: CertificateDer<'static>) -> Self {
+        Self { leaf }
+    }
+}
+
+impl ServerCertVerifier for PinnedLeaf {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        if end_entity.as_ref() == self.leaf.as_ref() {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(TlsError::General(
+                "peer certificate does not match cert_file".into(),
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &ring_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &ring_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        ring_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@
 mod acme;
 mod admin;
 mod agent;
+mod cluster;
 mod public;
 mod tcp;
 mod tls;

@@ -29,6 +29,32 @@ pub struct Config {
     pub quic: bool,
     /// Inclusive public port range for `echom tcp`. `None` refuses TCP tunnels.
     pub tcp_ports: Option<(u16, u16)>,
+    /// Stable id of this process. Empty until `serve` assigns one when `peers` is set.
+    pub node_id: String,
+    /// Other echom servers that share the hostname map. Empty runs one process.
+    pub peers: Vec<SocketAddr>,
+    /// Shared secret for `peers`. Compared as a hash and never logged.
+    pub cluster_token: Option<ClusterToken>,
+}
+
+/// Secret that [`fmt::Debug`] does not print.
+#[derive(Clone)]
+pub struct ClusterToken(String);
+
+impl ClusterToken {
+    pub fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ClusterToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[redacted]")
+    }
 }
 
 /// ACME account and the names to put on the certificate.
@@ -88,6 +114,12 @@ struct FileConfig {
     /// Inclusive range, `10000-10020`. Absent refuses `echom tcp`.
     #[serde(default)]
     tcp_ports: Option<String>,
+    #[serde(default)]
+    node_id: String,
+    #[serde(default)]
+    peers: Vec<String>,
+    #[serde(default)]
+    cluster_token: Option<String>,
     #[serde(default)]
     acme: Option<FileAcme>,
 }
@@ -149,6 +181,24 @@ impl Config {
             );
         }
         let admin_token = file.admin_token.filter(|token| !token.is_empty());
+        let mut peers = Vec::with_capacity(file.peers.len());
+        for peer in &file.peers {
+            peers.push(
+                peer.parse::<SocketAddr>()
+                    .with_context(|| format!("invalid peers entry {peer}"))?,
+            );
+        }
+        let cluster_token = file
+            .cluster_token
+            .filter(|token| !token.is_empty())
+            .map(ClusterToken::new);
+        if !peers.is_empty() && cluster_token.is_none() {
+            bail!("cluster_token is required when peers is set");
+        }
+        let node_id = file.node_id.trim().to_string();
+        if !node_id.is_empty() && !valid_node_id(&node_id) {
+            bail!("node_id must be 1-64 letters, digits, hyphens, or underscores");
+        }
         let acme = match file.acme {
             Some(acme) => Some(parse_acme(acme)?),
             None => None,
@@ -166,7 +216,31 @@ impl Config {
             acme,
             quic: file.quic,
             tcp_ports: file.tcp_ports.as_deref().map(parse_tcp_ports).transpose()?,
+            node_id,
+            peers,
+            cluster_token,
         })
+    }
+
+    /// Fill `node_id` from `{data_dir}/node-id` when peers are configured.
+    pub fn ensure_node_id(&mut self) -> anyhow::Result<()> {
+        if self.peers.is_empty() {
+            return Ok(());
+        }
+        if self.node_id.is_empty() {
+            let path = self.data_dir.join("node-id");
+            if let Ok(text) = fs::read_to_string(&path) {
+                let id = text.trim();
+                if valid_node_id(id) {
+                    self.node_id = id.to_string();
+                    return Ok(());
+                }
+            }
+            self.node_id = uuid::Uuid::new_v4().to_string();
+            fs::write(&path, &self.node_id)
+                .with_context(|| format!("failed to write {}", path.display()))?;
+        }
+        Ok(())
     }
 
     pub fn database_kind(&self) -> &'static str {
@@ -188,6 +262,14 @@ pub fn is_supported_database(url: &str) -> bool {
 
 fn default_quic() -> bool {
     true
+}
+
+fn valid_node_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
 fn parse_tcp_ports(value: &str) -> anyhow::Result<(u16, u16)> {

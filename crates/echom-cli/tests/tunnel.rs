@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use echom_cli::{connect_http, open_tunnel, Transport, TunnelKind, TunnelOptions};
 use echom_server::cert::{write_dev_cert, write_dev_cert_with};
-use echom_server::config::sqlite_url;
+use echom_server::config::{sqlite_url, ClusterToken};
 use echom_server::serve::start;
 use echom_server::store::Store;
 use echom_server::Config;
@@ -30,6 +30,9 @@ async fn http_and_websocket_bytes_reach_localhost() {
         acme: None,
         quic: true,
         tcp_ports: None,
+        node_id: String::new(),
+        peers: Vec::new(),
+        cluster_token: None,
     };
     let store = Store::open(&config.database_url).await.unwrap();
     store.migrate().await.unwrap();
@@ -182,6 +185,9 @@ async fn wildcard_zone_rejects_the_neighbor_and_exact_grant_wins() {
         acme: None,
         quic: true,
         tcp_ports: None,
+        node_id: String::new(),
+        peers: Vec::new(),
+        cluster_token: None,
     };
     let store = Store::open(&config.database_url).await.unwrap();
     store.migrate().await.unwrap();
@@ -371,6 +377,9 @@ async fn inspector_shows_the_request_and_the_server_does_not_store_it() {
         acme: None,
         quic: true,
         tcp_ports: None,
+        node_id: String::new(),
+        peers: Vec::new(),
+        cluster_token: None,
     };
     let store = Store::open(&config.database_url).await.unwrap();
     store.migrate().await.unwrap();
@@ -554,6 +563,9 @@ async fn drive_http(quic: bool, transport: Transport) -> String {
         acme: None,
         quic,
         tcp_ports: None,
+        node_id: String::new(),
+        peers: Vec::new(),
+        cluster_token: None,
     };
     let store = Store::open(&config.database_url).await.unwrap();
     store.migrate().await.unwrap();
@@ -670,6 +682,9 @@ async fn tcp_tunnel_copies_bytes_and_can_reject_an_address() {
         acme: None,
         quic: false,
         tcp_ports: Some((25000, 25040)),
+        node_id: String::new(),
+        peers: Vec::new(),
+        cluster_token: None,
     };
     let store = Store::open(&config.database_url).await.unwrap();
     store.migrate().await.unwrap();
@@ -800,6 +815,9 @@ async fn tcp_tunnels_require_a_configured_range() {
         acme: None,
         quic: false,
         tcp_ports: None,
+        node_id: String::new(),
+        peers: Vec::new(),
+        cluster_token: None,
     };
     let store = Store::open(&config.database_url).await.unwrap();
     store.migrate().await.unwrap();
@@ -896,6 +914,9 @@ async fn http_policy_tunnel(
         acme: None,
         quic: false,
         tcp_ports: None,
+        node_id: String::new(),
+        peers: Vec::new(),
+        cluster_token: None,
     };
     let store = Store::open(&config.database_url).await.unwrap();
     store.migrate().await.unwrap();
@@ -976,6 +997,9 @@ async fn a_loaded_wildcard_certificate_is_one_endpoint() {
         acme: None,
         quic: false,
         tcp_ports: None,
+        node_id: String::new(),
+        peers: Vec::new(),
+        cluster_token: None,
     };
     let store = Store::open(&config.database_url).await.unwrap();
     store.migrate().await.unwrap();
@@ -1050,6 +1074,9 @@ async fn a_wildcard_endpoint_requires_the_certificate_and_skips_the_base_domain(
         acme: None,
         quic: false,
         tcp_ports: None,
+        node_id: String::new(),
+        peers: Vec::new(),
+        cluster_token: None,
     };
     let store = Store::open(&config.database_url).await.unwrap();
     store.migrate().await.unwrap();
@@ -1100,6 +1127,9 @@ async fn two_agents_of_one_user_share_a_hostname() {
         acme: None,
         quic: false,
         tcp_ports: None,
+        node_id: String::new(),
+        peers: Vec::new(),
+        cluster_token: None,
     };
     let store = Store::open(&config.database_url).await.unwrap();
     store.migrate().await.unwrap();
@@ -1175,6 +1205,186 @@ async fn two_agents_of_one_user_share_a_hostname() {
     assert_eq!(only_beta, 3, "the remaining agent did not keep the name");
     drop(second);
     server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_bind_waits_until_the_peer_is_connected() {
+    let dir = tempfile::tempdir().unwrap();
+    let certs = write_dev_cert("echom.test", &dir.path().join("certs")).unwrap();
+    let db_path = dir.path().join("echom.db");
+    let mut config = server_config(&dir, &certs, &db_path);
+    config.node_id = "edge-a".to_string();
+    config.peers = vec!["127.0.0.1:1".parse().unwrap()];
+    config.cluster_token = Some(ClusterToken::new("test-cluster-token".to_string()));
+    let store = Store::open(&config.database_url).await.unwrap();
+    store.migrate().await.unwrap();
+    store.create_user("alice", true).await.unwrap();
+    let token = store.create_token("alice", "laptop").await.unwrap();
+    drop(store);
+    let server = start(config).await.unwrap();
+    let ca_pem = std::fs::read(&certs.ca_pem).unwrap();
+    let missing = open_tunnel(endpoint(
+        &server.local_addr.to_string(),
+        &token,
+        "127.0.0.1:9".parse().unwrap(),
+        Some("app.echom.test".to_string()),
+        &ca_pem,
+    ))
+    .await;
+    assert_refused(missing, "peer unavailable");
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn two_servers_share_a_hostname() {
+    let dir = tempfile::tempdir().unwrap();
+    let certs = write_dev_cert("echom.test", &dir.path().join("certs")).unwrap();
+    let db_path = dir.path().join("echom.db");
+    let store = Store::open(&sqlite_url(&db_path)).await.unwrap();
+    store.migrate().await.unwrap();
+    store.create_user("alice", true).await.unwrap();
+    store.create_user("bob", true).await.unwrap();
+    let alice = store.create_token("alice", "laptop").await.unwrap();
+    let bob = store.create_token("bob", "other").await.unwrap();
+    drop(store);
+    let addr_a = reserve_addr();
+    let addr_b = reserve_addr();
+    let mut first = server_config(&dir, &certs, &db_path);
+    first.listen = addr_a;
+    first.node_id = "edge-a".to_string();
+    first.peers = vec![addr_b];
+    first.cluster_token = Some(ClusterToken::new("test-cluster-token".to_string()));
+    first.data_dir = dir.path().join("a");
+    let mut second = server_config(&dir, &certs, &db_path);
+    second.listen = addr_b;
+    second.node_id = "edge-b".to_string();
+    second.peers = vec![addr_a];
+    second.cluster_token = Some(ClusterToken::new("test-cluster-token".to_string()));
+    second.data_dir = dir.path().join("b");
+    let server_a = start(first).await.unwrap();
+    let server_b = start(second).await.unwrap();
+    let alpha = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let alpha_addr = alpha.local_addr().unwrap();
+    let beta = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let beta_addr = beta.local_addr().unwrap();
+    tokio::spawn(reply(alpha, "alpha-ok"));
+    tokio::spawn(reply(beta, "beta-ok"));
+    let ca_pem = std::fs::read(&certs.ca_pem).unwrap();
+    let addr_a = server_a.local_addr.to_string();
+    let addr_b = server_b.local_addr.to_string();
+    let on_a = open_ready(&addr_a, &alice, alpha_addr, &ca_pem).await;
+    let mut reached = String::new();
+    for _ in 0..40 {
+        reached = http_get(&addr_b, "app.echom.test", &ca_pem).await;
+        if reached.contains("alpha-ok") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        reached.contains("alpha-ok"),
+        "the other server did not forward: {reached}"
+    );
+
+    let on_b = open_ready(&addr_b, &alice, beta_addr, &ca_pem).await;
+    let mut saw_both = false;
+    for _ in 0..20 {
+        let mut bodies = Vec::new();
+        for _ in 0..4 {
+            bodies.push(http_get(&addr_a, "app.echom.test", &ca_pem).await);
+        }
+        if bodies.iter().any(|body| body.contains("alpha-ok"))
+            && bodies.iter().any(|body| body.contains("beta-ok"))
+        {
+            saw_both = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(saw_both, "connections did not reach both agents");
+
+    let stolen = open_tunnel(endpoint(
+        &addr_b,
+        &bob,
+        alpha_addr,
+        Some("app.echom.test".to_string()),
+        &ca_pem,
+    ))
+    .await;
+    assert_refused(stolen, "in use");
+
+    drop(on_a);
+    let mut only_beta = 0;
+    for _ in 0..40 {
+        let body = http_get(&addr_b, "app.echom.test", &ca_pem).await;
+        if body.contains("beta-ok") && !body.contains("alpha-ok") {
+            only_beta += 1;
+            if only_beta == 3 {
+                break;
+            }
+        } else {
+            only_beta = 0;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(only_beta, 3, "the remaining server did not keep the name");
+    drop(on_b);
+    server_a.shutdown().await.unwrap();
+    server_b.shutdown().await.unwrap();
+}
+
+fn server_config(
+    dir: &tempfile::TempDir,
+    certs: &echom_server::cert::IssuedCerts,
+    db_path: &std::path::Path,
+) -> Config {
+    Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        base_domain: "echom.test".to_string(),
+        data_dir: dir.path().join("data"),
+        database_url: sqlite_url(db_path),
+        cert_file: certs.cert_pem.clone(),
+        key_file: certs.key_pem.clone(),
+        grace: Duration::from_secs(20),
+        public_ips: Vec::new(),
+        admin_token: None,
+        acme: None,
+        quic: false,
+        tcp_ports: None,
+        node_id: String::new(),
+        peers: Vec::new(),
+        cluster_token: None,
+    }
+}
+
+fn reserve_addr() -> std::net::SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap()
+}
+
+async fn open_ready(
+    server: &str,
+    token: &str,
+    upstream: std::net::SocketAddr,
+    ca_pem: &[u8],
+) -> echom_cli::Tunnel {
+    let mut last = String::new();
+    for _ in 0..40 {
+        match open_tunnel(endpoint(
+            server,
+            token,
+            upstream,
+            Some("app.echom.test".to_string()),
+            ca_pem,
+        ))
+        .await
+        {
+            Ok(tunnel) => return tunnel,
+            Err(err) => last = err.to_string(),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("tunnel did not bind: {last}");
 }
 
 fn endpoint(

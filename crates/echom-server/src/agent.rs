@@ -150,6 +150,7 @@ async fn session(app: &App, link: Link, mut incoming: PeerStreams) -> anyhow::Re
             }
             ClientMsg::Unbind { tunnel_id } => {
                 app.router.release(&session_id, &tunnel_id);
+                app.cluster.publish_release(&session_id, &tunnel_id);
                 app.tcp.release(&session_id, &tunnel_id);
                 write_msg(&mut control, &ServerMsg::UnbindOk { tunnel_id }).await?;
             }
@@ -166,6 +167,7 @@ async fn session(app: &App, link: Link, mut incoming: PeerStreams) -> anyhow::Re
     };
     let now = Instant::now();
     app.router.drain_session(&session_id, now, app.grace);
+    app.cluster.publish_drain(&session_id);
     app.tcp.drain_session(&session_id, now, app.grace);
     info!(session = %session_id, user = %principal.user_name, "agent disconnected");
     ended
@@ -207,6 +209,9 @@ async fn bind(app: &App, link: &Link, request: &BindRequest<'_>) -> anyhow::Resu
     }
     if request.kind == TunnelKind::Tcp {
         return bind_tcp(app, link, request, allow).await;
+    }
+    if !app.cluster.allows_bind() {
+        return Ok(err(request.request_id, "peer unavailable"));
     }
     if let Some(raw) = request.hostname {
         let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -254,8 +259,9 @@ async fn bind(app: &App, link: &Link, request: &BindRequest<'_>) -> anyhow::Resu
         local_display: format!("{}:{}", request.local_host, request.local_port),
         link: link.clone(),
         allow,
+        node_id: app.cluster.node_id(),
     };
-    if app.router.insert(&hostname, route, Instant::now()).is_err() {
+    if !remember(app, &hostname, route) {
         return Ok(err(request.request_id, "hostname is in use"));
     }
     let public_url = public_url(&hostname, app.public_port);
@@ -388,8 +394,9 @@ async fn bind_wildcard(
         local_display: format!("{}:{}", request.local_host, request.local_port),
         link: link.clone(),
         allow,
+        node_id: app.cluster.node_id(),
     };
-    if app.router.insert(&pattern, route, Instant::now()).is_err() {
+    if !remember(app, &pattern, route) {
         return Ok(err(request.request_id, "hostname is in use"));
     }
     let public_url = public_url(&pattern, app.public_port);
@@ -415,6 +422,7 @@ async fn bind_tcp(
         local_display: format!("{}:{}", request.local_host, request.local_port),
         link: link.clone(),
         allow,
+        node_id: app.cluster.node_id(),
     };
     let ports = app.tcp.clone();
     let port = match ports
@@ -437,6 +445,18 @@ async fn bind_tcp(
         hostname: format!("tcp:{port}"),
         public_url,
     })
+}
+
+fn remember(app: &App, hostname: &str, route: Route) -> bool {
+    if app
+        .router
+        .insert(hostname, route.clone(), Instant::now())
+        .is_err()
+    {
+        return false;
+    }
+    app.cluster.publish_upsert(hostname, &route);
+    true
 }
 
 fn err(request_id: &str, message: &str) -> ServerMsg {

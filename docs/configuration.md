@@ -22,6 +22,9 @@ Examples: [`examples/server.toml`](../examples/server.toml), [`examples/client.t
 | `acme` | no | Table that makes `serve` obtain `cert_file` from an ACME directory. See below |
 | `quic` | no | Listen for agent sessions on UDP at `listen`. Default true. `false` leaves agents on TLS |
 | `tcp_ports` | no | Inclusive range, such as `10000-10020`, for `echom tcp`. The sockets use the IP of `listen`. Omit it to refuse TCP tunnels |
+| `node_id` | no | Stable name of this process when `peers` is set. A new id is stored in `{data_dir}/node-id` when this is empty |
+| `peers` | no | Listen addresses of the other echom servers that share the hostname map. Empty runs one process |
+| `cluster_token` | with `peers` | Shared secret for those servers. Required when `peers` is not empty |
 
 `database_url` must start with `sqlite:`, `postgres://`, or `postgresql://`.
 
@@ -36,6 +39,14 @@ database_url = "postgres://echom:echom@127.0.0.1/echom"
 An absolute SQLite path needs three slashes: the `sqlite://` scheme plus the absolute path. Create the PostgreSQL database and user before `serve`. The server applies the schema itself. It does not start PostgreSQL.
 
 `user`, `token`, and `grant` read the same file so they open the same database as `serve`.
+
+Two servers that list each other in `peers` share one database and the same `cert_file` and `cluster_token`. A visitor to either server reaches an agent connected to the other. A hostname is refused until every peer is connected. Raw TCP ports stay on the server that accepted that agent.
+
+```toml
+node_id = "edge-a"
+peers = ["10.0.0.2:443"]
+cluster_token = "replace-with-a-long-random-secret"
+```
 
 `admin_token` is a bearer secret for the panel at `https://{base_domain}/`. Send it as `Authorization: Bearer …`. The panel can create users, show a new agent token once, grant names, and list live sessions. Tunnel hostnames are unchanged: they still copy bytes and do not serve the panel.
 

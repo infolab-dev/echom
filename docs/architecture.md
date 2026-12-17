@@ -1,6 +1,6 @@
 # Architecture
 
-echom is one Rust process on the server and one Rust process on the developer machine. The database is consulted when an agent connects or binds a name. A public request never waits on SQLite or PostgreSQL.
+echom is one Rust process on the server and one Rust process on the developer machine. A second server can share the hostname map. The database is consulted when an agent connects or binds a name. A public request never waits on SQLite or PostgreSQL.
 
 ## Processes
 
@@ -87,6 +87,12 @@ If a loaded certificate already contains `*.example.com`, either as a name on `c
 `echom http` listens on `127.0.0.1:4040` and shows the HTTP requests it forwarded. The page and its JSON stay in the agent process. Bodies are kept in memory, at most 64 KiB each and at most 100 exchanges. A WebSocket is recorded as the upgrade and then left alone. `--inspect` changes the loopback address. `--no-inspect` turns capture off. An address that is not loopback is rejected.
 
 The server does not parse these requests and does not write them to the database or the log.
+
+## Second server
+
+`peers` lists the other servers' listen addresses, and `cluster_token` is the shared secret. Both processes use the same `cert_file`: a peer connection is accepted only when the other side presents that certificate and the token. The agent still dials whichever server it can reach. Users, tokens, and grants come from one shared database.
+
+Binding, releasing, and disconnecting update the other server's in-memory map over a Yamux session on ALPN `echom-peer/1`. A visitor is answered from that map. If the chosen agent is connected to the other server, the process that accepted the visitor opens one stream to it, and that server opens the agent stream. The lookup does not read the database. A hostname bind waits until every configured peer is connected, so the two processes cannot give the name to two users. When a peer disconnects, its names enter the grace period. A raw TCP port stays on the server that accepted the agent.
 
 ## Limits
 

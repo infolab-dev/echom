@@ -393,6 +393,7 @@ mod tests {
                     local_display: "127.0.0.1:3000".to_string(),
                     link: Link::inert(),
                     allow: Vec::new(),
+                    node_id: String::new(),
                 },
                 std::time::Instant::now(),
             )

@@ -112,6 +112,8 @@ The same actions are available from the CLI, which does not need `admin_token`.
 
 Two agents of the same user may bind one hostname. Connections alternate between them. A second user cannot take the name while any of those agents holds it, including during the grace period after the last one disconnects.
 
+Two servers with the same `peers` and `cluster_token` share that map. A visitor to either server reaches an agent connected to the other. The servers use one database and the same certificate.
+
 ## Not in this version
 
 - HTTP/2 on the public edge. Offering it would break the byte splice.

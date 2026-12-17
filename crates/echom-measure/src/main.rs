@@ -44,6 +44,9 @@ async fn serve() -> anyhow::Result<()> {
         acme: None,
         quic: true,
         tcp_ports: None,
+        node_id: String::new(),
+        peers: Vec::new(),
+        cluster_token: None,
     };
     let store = Store::open(&config.database_url).await?;
     store.migrate().await?;

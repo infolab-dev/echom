@@ -10,8 +10,9 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use echom_proto::{tune_tcp, AgentEndpoint, ALPN_AGENT};
+use echom_proto::{tune_tcp, AgentEndpoint, ALPN_AGENT, ALPN_PEER};
 
+use crate::cluster::Cluster;
 use crate::config::{AcmeConfig, Config};
 use crate::router::Router;
 use crate::store::Store;
@@ -35,6 +36,7 @@ pub struct App {
     pub data_dir: PathBuf,
     pub certs: CertSet,
     pub tcp: TcpPorts,
+    pub cluster: Cluster,
     pub(crate) issuing: Arc<tokio::sync::Mutex<()>>,
     pub shutdown: CancellationToken,
     permits: Arc<Semaphore>,
@@ -68,6 +70,7 @@ impl App {
             data_dir: std::env::temp_dir(),
             certs: test_certs(),
             tcp: TcpPorts::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), None),
+            cluster: Cluster::disabled(),
             issuing: Arc::new(tokio::sync::Mutex::new(())),
             shutdown: CancellationToken::new(),
             permits: Arc::new(Semaphore::new(1)),
@@ -92,7 +95,7 @@ impl ServerHandle {
     }
 }
 
-pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
+pub async fn start(mut config: Config) -> anyhow::Result<ServerHandle> {
     tokio::fs::create_dir_all(&config.data_dir)
         .await
         .with_context(|| format!("failed to create {}", config.data_dir.display()))?;
@@ -102,6 +105,24 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
     crate::acme::ensure(&config).await?;
     let certs = tls::CertSet::open(&config.cert_file, &config.key_file)?;
     certs.load_cached(&config.data_dir.join("custom-certs"))?;
+    config.ensure_node_id()?;
+    let cluster = if config.peers.is_empty() {
+        Cluster::disabled()
+    } else {
+        let token = config
+            .cluster_token
+            .as_ref()
+            .context("cluster_token is required when peers is set")?
+            .as_str()
+            .to_string();
+        Cluster::open(
+            config.node_id.clone(),
+            token,
+            config.peers.clone(),
+            config.base_domain.clone(),
+            certs.peer_client_config()?,
+        )
+    };
     let acceptor = certs.acceptor()?;
     let listener = TcpListener::bind(config.listen)
         .await
@@ -128,6 +149,7 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
         data_dir: config.data_dir.clone(),
         certs,
         tcp: TcpPorts::new(config.listen.ip(), config.tcp_ports),
+        cluster: cluster.clone(),
         issuing: Arc::new(tokio::sync::Mutex::new(())),
         shutdown: shutdown.clone(),
         permits: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
@@ -139,6 +161,7 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
             .tcp_ports
             .map(|(start, end)| format!("{start}-{end}"))
             .unwrap_or_else(|| "off".to_string()),
+        peers = cluster.peer_count(),
         base_domain = %config.base_domain,
         database = config.database_kind(),
         "echom server listening"
@@ -157,9 +180,22 @@ async fn run(
     quic: Option<AgentEndpoint>,
     app: App,
 ) -> anyhow::Result<()> {
+    let peers = if app.cluster.enabled() {
+        let cluster = app.cluster.clone();
+        let dial_app = app.clone();
+        Some(tokio::spawn(async move { cluster.run(dial_app).await }))
+    } else {
+        None
+    };
     loop {
         tokio::select! {
-            _ = app.shutdown.cancelled() => return Ok(()),
+            _ = app.shutdown.cancelled() => {
+                if let Some(peers) = peers {
+                    peers.abort();
+                }
+                app.cluster.close();
+                return Ok(());
+            }
             incoming = accept_quic(&quic) => {
                 if let Some(session) = incoming {
                     let app = app.clone();
@@ -225,6 +261,12 @@ async fn accept_one(
     let alpn = tls.get_ref().1.alpn_protocol().map(|value| value.to_vec());
     if alpn.as_deref() == Some(ALPN_AGENT) {
         agent::handle(tls, app).await
+    } else if alpn.as_deref() == Some(ALPN_PEER) {
+        if !app.cluster.enabled() {
+            anyhow::bail!("cluster is not configured");
+        }
+        let cluster = app.cluster.clone();
+        cluster.accept(tls, app).await
     } else {
         public::handle(tls, app).await
     }

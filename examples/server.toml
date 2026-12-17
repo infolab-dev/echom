@@ -32,6 +32,12 @@ quic = true
 # Public ports for `echom tcp`. Omit the line to refuse TCP tunnels.
 # tcp_ports = "10000-10020"
 
+# A second server shares the hostname map. Both use this certificate and token,
+# and both list the other's listen address. Omit peers to run one process.
+# node_id = "edge-a"
+# peers = ["10.0.0.2:443"]
+# cluster_token = "replace-with-a-long-random-secret"
+
 # Seconds another user must wait before taking a hostname the previous
 # session just released. The same user can rebind immediately.
 grace_secs = 20

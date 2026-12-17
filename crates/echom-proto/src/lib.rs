@@ -29,6 +29,9 @@ pub const ALPN_AGENT: &[u8] = b"echom/1";
 /// splices the decrypted bytes to the local server, which speaks HTTP/1.1.
 pub const ALPN_HTTP: &[u8] = b"http/1.1";
 
+/// ALPN for a second echom server. Visitors and agents do not offer it.
+pub const ALPN_PEER: &[u8] = b"echom-peer/1";
+
 /// Enable `TCP_NODELAY` and a keepalive so idle tunnels survive NAT timeouts.
 pub fn tune_tcp(stream: &tokio::net::TcpStream) -> std::io::Result<()> {
     stream.set_nodelay(true)?;

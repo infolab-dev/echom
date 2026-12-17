@@ -77,12 +77,32 @@ pub fn ip_allowed(allow: &[AllowNet], peer: Option<IpAddr>) -> bool {
 }
 
 impl AllowNet {
+    /// Text form that [`parse_allow`] accepts. A full-length prefix is a bare address.
+    pub fn cidr(self) -> String {
+        match self {
+            Self::V4 { addr, mask } => {
+                format_cidr(std::net::Ipv4Addr::from(addr), mask.count_ones(), 32)
+            }
+            Self::V6 { addr, mask } => {
+                format_cidr(std::net::Ipv6Addr::from(addr), mask.count_ones(), 128)
+            }
+        }
+    }
+
     fn contains(self, ip: IpAddr) -> bool {
         match (self, ip) {
             (Self::V4 { addr, mask }, IpAddr::V4(ip)) => u32::from(ip) & mask == addr,
             (Self::V6 { addr, mask }, IpAddr::V6(ip)) => u128::from(ip) & mask == addr,
             _ => false,
         }
+    }
+}
+
+fn format_cidr(addr: impl std::fmt::Display, bits: u32, full: u32) -> String {
+    if bits == full {
+        addr.to_string()
+    } else {
+        format!("{addr}/{bits}")
     }
 }
 
@@ -102,5 +122,8 @@ mod tests {
         let mapped: IpAddr = "::ffff:192.0.2.1".parse().unwrap();
         assert!(ip_allowed(&[one], Some(mapped)));
         assert!(parse_allow("nope").is_err());
+        assert_eq!(net.cidr(), "10.1.2.0/24");
+        assert_eq!(one.cidr(), "192.0.2.1");
+        assert_eq!(parse_allow(&net.cidr()).unwrap().cidr(), net.cidr());
     }
 }

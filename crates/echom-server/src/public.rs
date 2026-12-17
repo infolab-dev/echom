@@ -1,12 +1,13 @@
 use std::time::Duration;
 
-use echom_proto::{ip_allowed, read_ack, write_preamble};
+use echom_proto::{ip_allowed, read_ack, write_preamble, LinkStream};
 use tokio::io::{copy_bidirectional, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::server::TlsStream;
 use tracing::debug;
 
+use crate::router::Route;
 use crate::serve::App;
 
 const ACK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -31,27 +32,47 @@ pub async fn handle(mut tls: TlsStream<TcpStream>, app: App) -> anyhow::Result<(
         return Ok(());
     }
 
-    let opened = route.link.open_stream().await;
-    let mut remote = match opened {
+    let mut remote = match open_route(&app, &route).await {
         Ok(stream) => stream,
-        Err(err) => {
-            debug!(%err, %sni, "failed to open tunnel stream");
-            write_http(&mut tls, 502, "Bad Gateway", "tunnel unavailable\n").await?;
+        Err(body) => {
+            write_http(&mut tls, 502, "Bad Gateway", body).await?;
             return Ok(());
         }
     };
+    let _ = copy_bidirectional(&mut tls, &mut remote).await;
+    Ok(())
+}
+
+async fn open_route(app: &App, route: &Route) -> Result<LinkStream, &'static str> {
+    if !app.cluster.is_local(&route.node_id) {
+        return match app
+            .cluster
+            .forward(&route.node_id, &route.session_id, &route.tunnel_id)
+            .await
+        {
+            Ok(stream) => Ok(stream),
+            Err(err) => {
+                debug!(%err, "failed to forward to a peer");
+                Err("tunnel unavailable\n")
+            }
+        };
+    }
+    let mut remote = match route.link.open_stream().await {
+        Ok(stream) => stream,
+        Err(err) => {
+            debug!(%err, "failed to open tunnel stream");
+            return Err("tunnel unavailable\n");
+        }
+    };
     if let Err(err) = write_preamble(&mut remote, &route.tunnel_id).await {
-        debug!(%err, %sni, "failed to write tunnel preamble");
-        write_http(&mut tls, 502, "Bad Gateway", "tunnel unavailable\n").await?;
-        return Ok(());
+        debug!(%err, "failed to write tunnel preamble");
+        return Err("tunnel unavailable\n");
     }
     let ack = timeout(ACK_TIMEOUT, read_ack(&mut remote)).await;
     if !matches!(ack, Ok(Ok(true))) {
-        write_http(&mut tls, 502, "Bad Gateway", "upstream unavailable\n").await?;
-        return Ok(());
+        return Err("upstream unavailable\n");
     }
-    let _ = copy_bidirectional(&mut tls, &mut remote).await;
-    Ok(())
+    Ok(remote)
 }
 
 async fn write_http(
