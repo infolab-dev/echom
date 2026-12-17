@@ -2,8 +2,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use echom_proto::{
-    read_msg, write_msg, AgentSession, ClientMsg, Link, Mux, PeerStreams, ServerMsg,
-    PROTOCOL_VERSION,
+    parse_allow, read_msg, write_msg, AgentSession, AllowNet, ClientMsg, Link, Mux, PeerStreams,
+    ServerMsg, TunnelKind, PROTOCOL_VERSION,
 };
 use rand::Rng;
 use tokio::net::TcpStream;
@@ -121,6 +121,9 @@ async fn session(app: &App, link: Link, mut incoming: PeerStreams) -> anyhow::Re
                 hostname,
                 local_host,
                 local_port,
+                kind,
+                remote_port,
+                allow_ips,
             } => {
                 let response = bind(
                     app,
@@ -134,6 +137,9 @@ async fn session(app: &App, link: Link, mut incoming: PeerStreams) -> anyhow::Re
                         hostname: hostname.as_deref(),
                         local_host: &local_host,
                         local_port,
+                        kind,
+                        remote_port,
+                        allow_ips: &allow_ips,
                     },
                 )
                 .await?;
@@ -141,6 +147,7 @@ async fn session(app: &App, link: Link, mut incoming: PeerStreams) -> anyhow::Re
             }
             ClientMsg::Unbind { tunnel_id } => {
                 app.router.release(&session_id, &tunnel_id);
+                app.tcp.release(&session_id, &tunnel_id);
                 write_msg(&mut control, &ServerMsg::UnbindOk { tunnel_id }).await?;
             }
             ClientMsg::Hello { .. } => {
@@ -154,8 +161,9 @@ async fn session(app: &App, link: Link, mut incoming: PeerStreams) -> anyhow::Re
             }
         }
     };
-    app.router
-        .drain_session(&session_id, Instant::now(), app.grace);
+    let now = Instant::now();
+    app.router.drain_session(&session_id, now, app.grace);
+    app.tcp.drain_session(&session_id, now, app.grace);
     info!(session = %session_id, user = %principal.user_name, "agent disconnected");
     ended
 }
@@ -169,6 +177,9 @@ struct BindRequest<'a> {
     hostname: Option<&'a str>,
     local_host: &'a str,
     local_port: u16,
+    kind: TunnelKind,
+    remote_port: Option<u16>,
+    allow_ips: &'a [String],
 }
 
 async fn bind(app: &App, link: &Link, request: &BindRequest<'_>) -> anyhow::Result<ServerMsg> {
@@ -183,6 +194,16 @@ async fn bind(app: &App, link: &Link, request: &BindRequest<'_>) -> anyhow::Resu
     }
     if request.local_port == 0 || request.local_host.is_empty() || request.local_host.len() > 255 {
         return Ok(err(request.request_id, "invalid local address"));
+    }
+    let mut allow = Vec::with_capacity(request.allow_ips.len());
+    for text in request.allow_ips {
+        match parse_allow(text) {
+            Ok(net) => allow.push(net),
+            Err(message) => return Ok(err(request.request_id, message)),
+        }
+    }
+    if request.kind == TunnelKind::Tcp {
+        return bind_tcp(app, link, request, allow).await;
     }
     let hostname = match request.hostname {
         Some(hostname) => match normalize_hostname(hostname) {
@@ -223,6 +244,7 @@ async fn bind(app: &App, link: &Link, request: &BindRequest<'_>) -> anyhow::Resu
         tunnel_id: request.tunnel_id.to_string(),
         local_display: format!("{}:{}", request.local_host, request.local_port),
         link: link.clone(),
+        allow,
     };
     if app.router.insert(&hostname, route, Instant::now()).is_err() {
         return Ok(err(request.request_id, "hostname is in use"));
@@ -322,6 +344,43 @@ pub fn public_url(hostname: &str, port: u16) -> String {
     } else {
         format!("https://{hostname}:{port}")
     }
+}
+
+async fn bind_tcp(
+    app: &App,
+    link: &Link,
+    request: &BindRequest<'_>,
+    allow: Vec<AllowNet>,
+) -> anyhow::Result<ServerMsg> {
+    let route = Route {
+        user_id: request.user_id.to_string(),
+        session_id: request.session_id.to_string(),
+        tunnel_id: request.tunnel_id.to_string(),
+        local_display: format!("{}:{}", request.local_host, request.local_port),
+        link: link.clone(),
+        allow,
+    };
+    let ports = app.tcp.clone();
+    let port = match ports
+        .bind_route(app.clone(), route, request.remote_port)
+        .await
+    {
+        Ok(port) => port,
+        Err(message) => return Ok(err(request.request_id, message)),
+    };
+    let public_url = format!("tcp://{}:{port}", app.base_domain);
+    info!(
+        %port,
+        %public_url,
+        session_id = request.session_id,
+        "tcp tunnel bound"
+    );
+    Ok(ServerMsg::BindOk {
+        request_id: request.request_id.to_string(),
+        tunnel_id: request.tunnel_id.to_string(),
+        hostname: format!("tcp:{port}"),
+        public_url,
+    })
 }
 
 fn err(request_id: &str, message: &str) -> ServerMsg {

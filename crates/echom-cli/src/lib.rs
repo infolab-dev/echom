@@ -10,3 +10,4 @@ mod inspect;
 
 pub use agent::{connect_http, open_tunnel, Transport, Tunnel, TunnelOptions};
 pub use config::{default_tls_name, normalize_server_addr, ClientConfig, ConfigOverrides};
+pub use echom_proto::TunnelKind;

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use echom_proto::Link;
+use echom_proto::{AllowNet, Link};
 
 #[derive(Clone)]
 pub struct Route {
@@ -18,6 +18,8 @@ pub struct Route {
     pub tunnel_id: String,
     pub local_display: String,
     pub link: Link,
+    /// Empty allows every visitor address.
+    pub allow: Vec<AllowNet>,
 }
 
 struct Entry {
@@ -128,6 +130,7 @@ mod tests {
             tunnel_id: format!("{session}-tunnel"),
             local_display: "127.0.0.1:3000".to_string(),
             link: Link::inert(),
+            allow: Vec::new(),
         }
     }
 

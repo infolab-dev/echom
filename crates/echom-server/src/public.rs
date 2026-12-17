@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use echom_proto::{read_ack, write_preamble};
+use echom_proto::{ip_allowed, read_ack, write_preamble};
 use tokio::io::{copy_bidirectional, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -25,6 +25,11 @@ pub async fn handle(mut tls: TlsStream<TcpStream>, app: App) -> anyhow::Result<(
         write_http(&mut tls, 404, "Not Found", "no tunnel\n").await?;
         return Ok(());
     };
+    let peer = tls.get_ref().0.peer_addr().ok().map(|addr| addr.ip());
+    if !ip_allowed(&route.allow, peer) {
+        write_http(&mut tls, 403, "Forbidden", "forbidden\n").await?;
+        return Ok(());
+    }
 
     let opened = route.link.open_stream().await;
     let mut remote = match opened {

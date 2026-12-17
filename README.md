@@ -2,7 +2,7 @@
 
 echom exposes a local HTTP port on a public HTTPS URL. You run the server on a VPS. A developer runs `echom http PORT` and gets a URL on your domain.
 
-This repository is the tunnel, both databases, the admin panel, and ACME issuance. The agent session is QUIC, with TLS as the fallback. A raw TCP tunnel is not in this version.
+This repository is the tunnel, both databases, the admin panel, and ACME issuance. The agent session is QUIC, with TLS as the fallback. `echom tcp` publishes a raw TCP port when the server has `tcp_ports` set.
 
 ## What you get
 
@@ -102,10 +102,15 @@ The same actions are available from the CLI, which does not need `admin_token`.
 
 `echom-server cert` writes a private CA for local experiments. To have the server request a certificate itself, add an `[acme]` table. A `*.` name is proven with DNS-01. An exact name is proven with HTTP-01 on port 80 while the certificate is issued. The staging Let's Encrypt directory is the one to try first. Details are in [Configuration](docs/configuration.md).
 
+## Endpoint policy
+
+`echom http 3000 --basic-auth user:password` answers `401` until the request carries that basic credential. The agent checks it locally and does not dial the local port on failure. `--allow-ip 203.0.113.4` or `--allow-ip 203.0.113.0/24` limits who can open the public connection. Both flags can be repeated. An empty allow list allows every address.
+
+`echom tcp 22` forwards raw bytes to a port the server picks from `tcp_ports`. `--remote-port 10022` asks for that port. `--allow-ip` works on TCP tunnels too. Basic auth does not: it is an HTTP header.
+
 ## Not in this version
 
 - HTTP/2 on the public edge. Offering it would break the byte splice.
-- Publishing a raw TCP port. `echom http` forwards one local TCP port as HTTPS.
 - A wildcard certificate for a custom zone. A custom hostname gets its own exact certificate.
 
 ## Development

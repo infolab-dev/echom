@@ -21,6 +21,7 @@ Examples: [`examples/server.toml`](../examples/server.toml), [`examples/client.t
 | `admin_token` | no | When set, the base-domain apex serves the admin UI. Omit it to leave the apex as `no tunnel` |
 | `acme` | no | Table that makes `serve` obtain `cert_file` from an ACME directory. See below |
 | `quic` | no | Listen for agent sessions on UDP at `listen`. Default true. `false` leaves agents on TLS |
+| `tcp_ports` | no | Inclusive range, such as `10000-10020`, for `echom tcp`. The sockets use the IP of `listen`. Omit it to refuse TCP tunnels |
 
 `database_url` must start with `sqlite:`, `postgres://`, or `postgresql://`.
 
@@ -81,6 +82,8 @@ When `server` is a hostname, `tls_name` defaults to that hostname. Connecting to
 `--ca-file` on the command line replaces `ca_file` from the config. A path in the file is relative to the config file.
 
 `--transport` is `auto` (the default), `quic`, or `tcp`. `auto` gives the QUIC handshake 700 ms and then uses TLS. The server must be listening on UDP for QUIC. `quic = false` in the server config turns that socket off.
+
+`echom http` accepts `--basic-auth user:password` and `--allow-ip`. The password stays on the developer machine. `echom tcp PORT` publishes a raw port from `tcp_ports`. `--remote-port` asks for one port in that range. `--allow-ip` takes an address or a CIDR such as `203.0.113.0/24`, and can be repeated. An empty list allows every visitor.
 
 ## DNS
 

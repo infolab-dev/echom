@@ -4,9 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context};
+use base64::Engine;
 use echom_proto::{
     connect_agent, read_msg, read_preamble, tune_tcp, write_ack, write_msg, ClientMsg, Link, Mode,
-    Mux, PeerStreams, ServerMsg, ALPN_AGENT, ALPN_HTTP, PROTOCOL_VERSION,
+    Mux, PeerStreams, ServerMsg, TunnelKind, ALPN_AGENT, ALPN_HTTP, PROTOCOL_VERSION,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -47,6 +48,13 @@ pub struct TunnelOptions {
     /// Loopback address for the local request inspector. `None` disables it.
     pub inspect: Option<std::net::SocketAddr>,
     pub transport: Transport,
+    pub kind: TunnelKind,
+    /// Public port to request for a TCP tunnel. `None` lets the server choose.
+    pub remote_port: Option<u16>,
+    /// Visitor addresses allowed to open this endpoint. Empty allows all.
+    pub allow_ips: Vec<String>,
+    /// HTTP basic credentials. Checked here, so the password is not sent to the server.
+    pub basic_auth: Vec<(String, String)>,
     pub shutdown: CancellationToken,
 }
 
@@ -118,6 +126,9 @@ pub async fn open_tunnel(opts: TunnelOptions) -> anyhow::Result<Tunnel> {
             hostname: opts.hostname.clone(),
             local_host: opts.local_host.clone(),
             local_port: opts.local_port,
+            kind: opts.kind,
+            remote_port: opts.remote_port,
+            allow_ips: opts.allow_ips.clone(),
         },
     )
     .await?;
@@ -132,6 +143,7 @@ pub async fn open_tunnel(opts: TunnelOptions) -> anyhow::Result<Tunnel> {
     };
 
     let shutdown = opts.shutdown.clone();
+    let basic_auth = opts.basic_auth.clone();
     let link = connected.link;
     let mut incoming = connected.incoming;
     let driver = connected.driver;
@@ -148,8 +160,11 @@ pub async fn open_tunnel(opts: TunnelOptions) -> anyhow::Result<Tunnel> {
                         Some(stream) => {
                             let targets = targets.clone();
                             let captures = captures.clone();
+                            let basic_auth = basic_auth.clone();
                             joins.spawn(async move {
-                                if let Err(err) = proxy_stream(stream, targets, captures).await {
+                                if let Err(err) =
+                                    proxy_stream(stream, targets, captures, basic_auth).await
+                                {
                                     debug!(%err, "tunnel stream ended");
                                 }
                             });
@@ -177,6 +192,7 @@ async fn proxy_stream(
     mut stream: echom_proto::LinkStream,
     targets: Arc<Mutex<HashMap<String, (String, u16)>>>,
     captures: Option<Store>,
+    basic_auth: Vec<(String, String)>,
 ) -> anyhow::Result<()> {
     let tunnel_id = read_preamble(&mut stream).await?;
     let target = targets
@@ -188,19 +204,150 @@ async fn proxy_stream(
         write_ack(&mut stream, false).await?;
         return Ok(());
     };
-    match TcpStream::connect((host.as_str(), port)).await {
+    if basic_auth.is_empty() {
+        return dial_and_splice(&mut stream, &host, port, captures, None).await;
+    }
+    // The server copies visitor bytes only after the ack, so the password check
+    // happens on this side and the expected password never leaves the process.
+    write_ack(&mut stream, true).await?;
+    let head = read_http_head(&mut stream).await?;
+    if !basic_allows(&head, &basic_auth) {
+        let response = http_response(401, "Unauthorized", "unauthorized\n", true);
+        let _ = stream.write_all(response.as_bytes()).await;
+        if let Some(store) = captures {
+            let mut capture = Capture::new(store);
+            capture.observe_visitor(&head);
+            capture.observe_local(response.as_bytes());
+            capture.finish();
+        }
+        let _ = stream.shutdown().await;
+        return Ok(());
+    }
+    dial_and_splice(&mut stream, &host, port, captures, Some(head)).await
+}
+
+async fn dial_and_splice(
+    stream: &mut echom_proto::LinkStream,
+    host: &str,
+    port: u16,
+    captures: Option<Store>,
+    head: Option<Vec<u8>>,
+) -> anyhow::Result<()> {
+    match TcpStream::connect((host, port)).await {
         Ok(mut local) => {
             let _ = tune_tcp(&local);
-            write_ack(&mut stream, true).await?;
-            let capture = captures.map(Capture::new);
-            let _ = splice(&mut stream, &mut local, capture).await;
+            if head.is_none() {
+                write_ack(stream, true).await?;
+            }
+            let mut capture = captures.map(Capture::new);
+            if let Some(head) = &head {
+                if local.write_all(head).await.is_err() {
+                    return Ok(());
+                }
+                if let Some(capture) = capture.as_mut() {
+                    capture.observe_visitor(head);
+                }
+            }
+            let _ = splice(stream, &mut local, capture).await;
             Ok(())
         }
         Err(_) => {
-            write_ack(&mut stream, false).await?;
+            if head.is_none() {
+                write_ack(stream, false).await?;
+            } else {
+                let response = http_response(502, "Bad Gateway", "upstream unavailable\n", false);
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
             Ok(())
         }
     }
+}
+
+const HEADER_CAP: usize = 16 * 1024;
+
+async fn read_http_head(stream: &mut echom_proto::LinkStream) -> anyhow::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    loop {
+        if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+            return Ok(buf);
+        }
+        if buf.len() >= HEADER_CAP {
+            return Ok(buf);
+        }
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok(buf);
+        }
+        let room = HEADER_CAP - buf.len();
+        buf.extend_from_slice(&tmp[..n.min(room)]);
+    }
+}
+
+fn basic_allows(head: &[u8], creds: &[(String, String)]) -> bool {
+    if !head.windows(4).any(|window| window == b"\r\n\r\n") {
+        return false;
+    }
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut request = httparse::Request::new(&mut headers);
+    let Ok(httparse::Status::Complete(_)) = request.parse(head) else {
+        return false;
+    };
+    let Some(value) = request
+        .headers
+        .iter()
+        .find(|header| header.name.eq_ignore_ascii_case("authorization"))
+        .map(|header| header.value)
+    else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(value) else {
+        return false;
+    };
+    let mut parts = text.split_whitespace();
+    let Some(scheme) = parts.next() else {
+        return false;
+    };
+    let Some(token) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() || !scheme.eq_ignore_ascii_case("basic") {
+        return false;
+    }
+    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(token) else {
+        return false;
+    };
+    let Some(split) = decoded.iter().position(|byte| *byte == b':') else {
+        return false;
+    };
+    let user = &decoded[..split];
+    let password = &decoded[split + 1..];
+    creds.iter().any(|(want_user, want_password)| {
+        ct_eq(want_user.as_bytes(), user) && ct_eq(want_password.as_bytes(), password)
+    })
+}
+
+fn ct_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in left.iter().zip(right) {
+        diff |= left ^ right;
+    }
+    diff == 0
+}
+
+fn http_response(status: u16, reason: &str, body: &str, authenticate: bool) -> String {
+    let challenge = if authenticate {
+        "WWW-Authenticate: Basic realm=\"echom\"\r\n"
+    } else {
+        ""
+    };
+    format!(
+        "HTTP/1.1 {status} {reason}\r\nServer: echom\r\n{challenge}Content-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
 }
 
 async fn splice(

@@ -24,7 +24,7 @@ The server listens on one TCP port. After the TLS handshake it looks at ALPN:
 
 HTTP/2 is not offered. The edge does not speak HTTP. It looks up the client SNI in an in-memory map, opens one multiplexed stream to that agent, writes a short preamble, waits for an ack, and then copies bytes in both directions. WebSocket and SSE are ordinary bytes on that connection, so the local server handles them itself.
 
-Unknown names get `404` with the body `no tunnel`. A failed stream or ack gets `502`.
+Unknown names get `404` with the body `no tunnel`. A failed stream or ack gets `502`. A visitor address outside the endpoint's allow list gets `403` and does not open a stream. An empty allow list allows every address.
 
 ## Agent session
 
@@ -38,7 +38,11 @@ The first message is `hello` with protocol version 1 and the token. The server a
 
 Each visitor causes the server to open a new stream on that agent session, whether the session is QUIC or Yamux. The preamble is version, kind, and the tunnel id. The agent acks and then copies bytes to the local port it stored for that id. Dropping the session removes its routes. The same user can bind the name again during the grace window. Another user cannot until that window ends. The default grace is 20 seconds.
 
-Visitors still arrive on TCP. The public splice does not parse HTTP and does not switch to QUIC. A localhost comparison of the two agent transports is in [measurements](measurements.md).
+Visitors to an HTTPS endpoint still arrive on TCP. The public splice does not parse HTTP and does not switch to QUIC. A localhost comparison of the two agent transports is in [measurements](measurements.md).
+
+`echom tcp` asks for a raw TCP port instead of a hostname. The server listens on one port from `tcp_ports`, on the same address as the TLS listener, and copies bytes with no TLS and no HTTP. The public URL is `tcp://base_domain:port`. Without `tcp_ports`, the bind is refused. The port stays reserved for the grace period after the session ends, so another user cannot take it immediately.
+
+`--basic-auth user:password` is checked by the agent, on the first HTTP request of a connection, before it dials the local port. A missing or wrong password gets `401` and the local port is not contacted. The expected password is not sent to the server. `--allow-ip` is a single address or a CIDR. The server compares it with the visitor's TCP address before opening a stream. Both flags can be repeated.
 
 TCP sockets use `TCP_NODELAY` and a 30 second keepalive.
 

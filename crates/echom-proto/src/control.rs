@@ -5,6 +5,14 @@ use crate::error::ProtoError;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelKind {
+    #[default]
+    Http,
+    Tcp,
+}
+
 const MAX_CONTROL_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,6 +29,15 @@ pub enum ClientMsg {
         hostname: Option<String>,
         local_host: String,
         local_port: u16,
+        /// `http` when an older agent omits it.
+        #[serde(default)]
+        kind: TunnelKind,
+        /// Requested public port for a TCP tunnel.
+        #[serde(default)]
+        remote_port: Option<u16>,
+        /// Visitor addresses allowed to open this endpoint. Empty allows all.
+        #[serde(default)]
+        allow_ips: Vec<String>,
     },
     Unbind {
         tunnel_id: String,

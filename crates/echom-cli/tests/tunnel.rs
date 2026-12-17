@@ -1,6 +1,8 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
-use echom_cli::{connect_http, open_tunnel, Transport, TunnelOptions};
+use echom_cli::{connect_http, open_tunnel, Transport, TunnelKind, TunnelOptions};
 use echom_server::cert::{write_dev_cert, write_dev_cert_with};
 use echom_server::config::sqlite_url;
 use echom_server::serve::start;
@@ -27,6 +29,7 @@ async fn http_and_websocket_bytes_reach_localhost() {
         admin_token: None,
         acme: None,
         quic: true,
+        tcp_ports: None,
     };
     let store = Store::open(&config.database_url).await.unwrap();
     store.migrate().await.unwrap();
@@ -84,6 +87,10 @@ async fn http_and_websocket_bytes_reach_localhost() {
         insecure: false,
         inspect: None,
         transport: Transport::Tcp,
+        kind: TunnelKind::Http,
+        remote_port: None,
+        allow_ips: Vec::new(),
+        basic_auth: Vec::new(),
         shutdown: shutdown.clone(),
     })
     .await
@@ -109,6 +116,10 @@ async fn http_and_websocket_bytes_reach_localhost() {
         insecure: false,
         inspect: None,
         transport: Transport::Tcp,
+        kind: TunnelKind::Http,
+        remote_port: None,
+        allow_ips: Vec::new(),
+        basic_auth: Vec::new(),
         shutdown: CancellationToken::new(),
     })
     .await;
@@ -131,6 +142,10 @@ async fn http_and_websocket_bytes_reach_localhost() {
         insecure: false,
         inspect: None,
         transport: Transport::Tcp,
+        kind: TunnelKind::Http,
+        remote_port: None,
+        allow_ips: Vec::new(),
+        basic_auth: Vec::new(),
         shutdown: CancellationToken::new(),
     })
     .await
@@ -166,6 +181,7 @@ async fn wildcard_zone_rejects_the_neighbor_and_exact_grant_wins() {
         admin_token: None,
         acme: None,
         quic: true,
+        tcp_ports: None,
     };
     let store = Store::open(&config.database_url).await.unwrap();
     store.migrate().await.unwrap();
@@ -218,6 +234,10 @@ async fn wildcard_zone_rejects_the_neighbor_and_exact_grant_wins() {
         insecure: false,
         inspect: None,
         transport: Transport::Tcp,
+        kind: TunnelKind::Http,
+        remote_port: None,
+        allow_ips: Vec::new(),
+        basic_auth: Vec::new(),
         shutdown: shutdown.clone(),
     })
     .await
@@ -236,6 +256,10 @@ async fn wildcard_zone_rejects_the_neighbor_and_exact_grant_wins() {
         insecure: false,
         inspect: None,
         transport: Transport::Tcp,
+        kind: TunnelKind::Http,
+        remote_port: None,
+        allow_ips: Vec::new(),
+        basic_auth: Vec::new(),
         shutdown: CancellationToken::new(),
     })
     .await;
@@ -252,6 +276,10 @@ async fn wildcard_zone_rejects_the_neighbor_and_exact_grant_wins() {
         insecure: false,
         inspect: None,
         transport: Transport::Tcp,
+        kind: TunnelKind::Http,
+        remote_port: None,
+        allow_ips: Vec::new(),
+        basic_auth: Vec::new(),
         shutdown: CancellationToken::new(),
     })
     .await;
@@ -268,6 +296,10 @@ async fn wildcard_zone_rejects_the_neighbor_and_exact_grant_wins() {
         insecure: false,
         inspect: None,
         transport: Transport::Tcp,
+        kind: TunnelKind::Http,
+        remote_port: None,
+        allow_ips: Vec::new(),
+        basic_auth: Vec::new(),
         shutdown: CancellationToken::new(),
     })
     .await;
@@ -284,6 +316,10 @@ async fn wildcard_zone_rejects_the_neighbor_and_exact_grant_wins() {
         insecure: false,
         inspect: None,
         transport: Transport::Tcp,
+        kind: TunnelKind::Http,
+        remote_port: None,
+        allow_ips: Vec::new(),
+        basic_auth: Vec::new(),
         shutdown: CancellationToken::new(),
     })
     .await
@@ -302,6 +338,10 @@ async fn wildcard_zone_rejects_the_neighbor_and_exact_grant_wins() {
         insecure: false,
         inspect: None,
         transport: Transport::Tcp,
+        kind: TunnelKind::Http,
+        remote_port: None,
+        allow_ips: Vec::new(),
+        basic_auth: Vec::new(),
         shutdown: CancellationToken::new(),
     })
     .await;
@@ -330,6 +370,7 @@ async fn inspector_shows_the_request_and_the_server_does_not_store_it() {
         admin_token: None,
         acme: None,
         quic: true,
+        tcp_ports: None,
     };
     let store = Store::open(&config.database_url).await.unwrap();
     store.migrate().await.unwrap();
@@ -390,6 +431,10 @@ async fn inspector_shows_the_request_and_the_server_does_not_store_it() {
         insecure: false,
         inspect: Some("127.0.0.1:0".parse().unwrap()),
         transport: Transport::Tcp,
+        kind: TunnelKind::Http,
+        remote_port: None,
+        allow_ips: Vec::new(),
+        basic_auth: Vec::new(),
         shutdown: shutdown.clone(),
     })
     .await
@@ -508,6 +553,7 @@ async fn drive_http(quic: bool, transport: Transport) -> String {
         admin_token: None,
         acme: None,
         quic,
+        tcp_ports: None,
     };
     let store = Store::open(&config.database_url).await.unwrap();
     store.migrate().await.unwrap();
@@ -545,6 +591,10 @@ async fn drive_http(quic: bool, transport: Transport) -> String {
         insecure: false,
         inspect: None,
         transport,
+        kind: TunnelKind::Http,
+        remote_port: None,
+        allow_ips: Vec::new(),
+        basic_auth: Vec::new(),
         shutdown: shutdown.clone(),
     })
     .await
@@ -600,4 +650,326 @@ async fn websocket_probe(server: &str, hostname: &str, ca_pem: &[u8]) -> String 
         body.extend_from_slice(&buf[..n]);
     }
     String::from_utf8_lossy(&body).into_owned()
+}
+
+#[tokio::test]
+async fn tcp_tunnel_copies_bytes_and_can_reject_an_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let certs = write_dev_cert("echom.test", &dir.path().join("certs")).unwrap();
+    let db_path = dir.path().join("echom.db");
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        base_domain: "echom.test".to_string(),
+        data_dir: dir.path().join("data"),
+        database_url: sqlite_url(&db_path),
+        cert_file: certs.cert_pem,
+        key_file: certs.key_pem,
+        grace: Duration::from_secs(20),
+        public_ips: Vec::new(),
+        admin_token: None,
+        acme: None,
+        quic: false,
+        tcp_ports: Some((25000, 25040)),
+    };
+    let store = Store::open(&config.database_url).await.unwrap();
+    store.migrate().await.unwrap();
+    store.create_user("alice", true).await.unwrap();
+    let token = store.create_token("alice", "laptop").await.unwrap();
+    drop(store);
+    let server = start(config).await.unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = upstream.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 16];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                let _ = socket.write_all(&buf[..n]).await;
+            });
+        }
+    });
+    let ca_pem = std::fs::read(certs.ca_pem).unwrap();
+    let server_addr = server.local_addr.to_string();
+    let denied = open_tunnel(TunnelOptions {
+        server: server_addr.clone(),
+        tls_name: "echom.test".to_string(),
+        token: token.clone(),
+        local_host: upstream_addr.ip().to_string(),
+        local_port: upstream_addr.port(),
+        hostname: None,
+        ca_pem: Some(ca_pem.clone()),
+        insecure: false,
+        inspect: None,
+        transport: Transport::Tcp,
+        kind: TunnelKind::Tcp,
+        remote_port: None,
+        allow_ips: vec!["192.0.2.1".to_string()],
+        basic_auth: Vec::new(),
+        shutdown: CancellationToken::new(),
+    })
+    .await
+    .unwrap();
+    let denied_port = tcp_port(&denied.public_url);
+    let mut denied_sock = tokio::net::TcpStream::connect(("127.0.0.1", denied_port))
+        .await
+        .unwrap();
+    let _ = denied_sock.write_all(b"ping").await;
+    let mut buf = [0u8; 8];
+    let read = tokio::time::timeout(Duration::from_secs(2), denied_sock.read(&mut buf)).await;
+    match read {
+        Ok(Ok(0)) | Ok(Err(_)) => {}
+        Ok(Ok(n)) => panic!("a rejected address received {n} bytes"),
+        Err(_) => panic!("timed out waiting for the rejected connection to close"),
+    }
+
+    let outside = open_tunnel(TunnelOptions {
+        server: server_addr.clone(),
+        tls_name: "echom.test".to_string(),
+        token: token.clone(),
+        local_host: upstream_addr.ip().to_string(),
+        local_port: upstream_addr.port(),
+        hostname: None,
+        ca_pem: Some(ca_pem.clone()),
+        insecure: false,
+        inspect: None,
+        transport: Transport::Tcp,
+        kind: TunnelKind::Tcp,
+        remote_port: Some(1),
+        allow_ips: Vec::new(),
+        basic_auth: Vec::new(),
+        shutdown: CancellationToken::new(),
+    })
+    .await;
+    assert_refused(outside, "outside the configured range");
+
+    let tunnel = open_tunnel(TunnelOptions {
+        server: server_addr,
+        tls_name: "echom.test".to_string(),
+        token,
+        local_host: upstream_addr.ip().to_string(),
+        local_port: upstream_addr.port(),
+        hostname: None,
+        ca_pem: Some(ca_pem),
+        insecure: false,
+        inspect: None,
+        transport: Transport::Tcp,
+        kind: TunnelKind::Tcp,
+        remote_port: None,
+        allow_ips: Vec::new(),
+        basic_auth: Vec::new(),
+        shutdown: CancellationToken::new(),
+    })
+    .await
+    .unwrap();
+    assert!(tunnel.public_url.starts_with("tcp://echom.test:"));
+    let port = tcp_port(&tunnel.public_url);
+    let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    sock.write_all(b"ping").await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"ping");
+    drop(tunnel);
+    drop(denied);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tcp_tunnels_require_a_configured_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let certs = write_dev_cert("echom.test", &dir.path().join("certs")).unwrap();
+    let db_path = dir.path().join("echom.db");
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        base_domain: "echom.test".to_string(),
+        data_dir: dir.path().join("data"),
+        database_url: sqlite_url(&db_path),
+        cert_file: certs.cert_pem,
+        key_file: certs.key_pem,
+        grace: Duration::from_secs(20),
+        public_ips: Vec::new(),
+        admin_token: None,
+        acme: None,
+        quic: false,
+        tcp_ports: None,
+    };
+    let store = Store::open(&config.database_url).await.unwrap();
+    store.migrate().await.unwrap();
+    store.create_user("alice", true).await.unwrap();
+    let token = store.create_token("alice", "laptop").await.unwrap();
+    drop(store);
+    let server = start(config).await.unwrap();
+    let ca_pem = std::fs::read(certs.ca_pem).unwrap();
+    let opened = open_tunnel(TunnelOptions {
+        server: server.local_addr.to_string(),
+        tls_name: "echom.test".to_string(),
+        token,
+        local_host: "127.0.0.1".to_string(),
+        local_port: 9,
+        hostname: None,
+        ca_pem: Some(ca_pem),
+        insecure: false,
+        inspect: None,
+        transport: Transport::Tcp,
+        kind: TunnelKind::Tcp,
+        remote_port: None,
+        allow_ips: Vec::new(),
+        basic_auth: Vec::new(),
+        shutdown: CancellationToken::new(),
+    })
+    .await;
+    assert_refused(opened, "not enabled");
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn basic_auth_does_not_dial_until_the_password_matches() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (_dir, server_addr, hostname, ca_pem, tunnel, server) = http_policy_tunnel(
+        Vec::new(),
+        vec![("ada".to_string(), "s3cret".to_string())],
+        hits.clone(),
+    )
+    .await;
+    let missing = http_get(&server_addr, &hostname, &ca_pem).await;
+    assert!(missing.contains("401"), "{missing}");
+    assert!(missing.contains("unauthorized"), "{missing}");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    let wrong = http_get_auth(&server_addr, &hostname, &ca_pem, "YWRhOm5v").await;
+    assert!(wrong.contains("401"), "{wrong}");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    let ok = http_get_auth(&server_addr, &hostname, &ca_pem, "YWRhOnMzY3JldA==").await;
+    assert!(ok.contains("hello-from-upstream"), "{ok}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    drop(tunnel);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn allow_list_rejects_before_a_stream_opens() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (_dir, server_addr, hostname, ca_pem, tunnel, server) =
+        http_policy_tunnel(vec!["192.0.2.1".to_string()], Vec::new(), hits.clone()).await;
+    let denied = http_get(&server_addr, &hostname, &ca_pem).await;
+    assert!(denied.contains("403"), "{denied}");
+    assert!(denied.contains("forbidden"), "{denied}");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    drop(tunnel);
+    server.shutdown().await.unwrap();
+}
+
+async fn http_policy_tunnel(
+    allow_ips: Vec<String>,
+    basic_auth: Vec<(String, String)>,
+    hits: Arc<AtomicUsize>,
+) -> (
+    tempfile::TempDir,
+    String,
+    String,
+    Vec<u8>,
+    echom_cli::Tunnel,
+    echom_server::ServerHandle,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let certs = write_dev_cert("echom.test", &dir.path().join("certs")).unwrap();
+    let db_path = dir.path().join("echom.db");
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        base_domain: "echom.test".to_string(),
+        data_dir: dir.path().join("data"),
+        database_url: sqlite_url(&db_path),
+        cert_file: certs.cert_pem.clone(),
+        key_file: certs.key_pem,
+        grace: Duration::from_secs(20),
+        public_ips: Vec::new(),
+        admin_token: None,
+        acme: None,
+        quic: false,
+        tcp_ports: None,
+    };
+    let store = Store::open(&config.database_url).await.unwrap();
+    store.migrate().await.unwrap();
+    store.create_user("alice", true).await.unwrap();
+    let token = store.create_token("alice", "laptop").await.unwrap();
+    drop(store);
+    let server = start(config).await.unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = upstream.accept().await else {
+                break;
+            };
+            hits.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let Ok(_) = socket.read(&mut buf).await else {
+                    return;
+                };
+                let body = b"hello-from-upstream";
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(body).await;
+            });
+        }
+    });
+    let ca_pem = std::fs::read(&certs.ca_pem).unwrap();
+    let server_addr = server.local_addr.to_string();
+    let tunnel = open_tunnel(TunnelOptions {
+        server: server_addr.clone(),
+        tls_name: "echom.test".to_string(),
+        token,
+        local_host: upstream_addr.ip().to_string(),
+        local_port: upstream_addr.port(),
+        hostname: None,
+        ca_pem: Some(ca_pem.clone()),
+        insecure: false,
+        inspect: None,
+        transport: Transport::Tcp,
+        kind: TunnelKind::Http,
+        remote_port: None,
+        allow_ips,
+        basic_auth,
+        shutdown: CancellationToken::new(),
+    })
+    .await
+    .unwrap();
+    (
+        dir,
+        server_addr,
+        tunnel.hostname.clone(),
+        ca_pem,
+        tunnel,
+        server,
+    )
+}
+
+fn tcp_port(url: &str) -> u16 {
+    url.rsplit(':').next().unwrap().parse().unwrap()
+}
+
+async fn http_get_auth(server: &str, hostname: &str, ca_pem: &[u8], basic: &str) -> String {
+    let mut tls = connect_http(server, hostname, Some(ca_pem), false)
+        .await
+        .unwrap();
+    let request = format!(
+        "GET / HTTP/1.1\r\nHost: {hostname}\r\nAuthorization: Basic {basic}\r\nConnection: close\r\n\r\n"
+    );
+    tls.write_all(request.as_bytes()).await.unwrap();
+    let mut body = String::new();
+    tls.read_to_string(&mut body).await.unwrap();
+    body
 }

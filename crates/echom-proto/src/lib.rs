@@ -5,6 +5,7 @@
 //! per public connection. The server never tells the agent which address to
 //! dial. The data preamble only names a tunnel the agent already created.
 
+mod allow;
 mod control;
 mod data;
 mod error;
@@ -12,7 +13,8 @@ mod link;
 mod mux;
 mod quic;
 
-pub use control::{read_msg, write_msg, ClientMsg, ServerMsg, PROTOCOL_VERSION};
+pub use allow::{ip_allowed, parse_allow, AllowNet};
+pub use control::{read_msg, write_msg, ClientMsg, ServerMsg, TunnelKind, PROTOCOL_VERSION};
 pub use data::{read_ack, read_preamble, write_ack, write_preamble};
 pub use error::ProtoError;
 pub use link::{Link, LinkError, LinkStream, PeerStreams};

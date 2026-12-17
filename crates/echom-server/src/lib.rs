@@ -9,6 +9,7 @@ mod acme;
 mod admin;
 mod agent;
 mod public;
+mod tcp;
 mod tls;
 
 pub mod access;

@@ -29,6 +29,9 @@ key_file = "certs/key.pem"
 # Agent sessions also listen on UDP at the same address. Set false to use TLS only.
 quic = true
 
+# Public ports for `echom tcp`. Omit the line to refuse TCP tunnels.
+# tcp_ports = "10000-10020"
+
 # Seconds another user must wait before taking a hostname the previous
 # session just released. The same user can rebind immediately.
 grace_secs = 20

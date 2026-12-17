@@ -15,6 +15,7 @@ use echom_proto::{tune_tcp, AgentEndpoint, ALPN_AGENT};
 use crate::config::{AcmeConfig, Config};
 use crate::router::Router;
 use crate::store::Store;
+use crate::tcp::TcpPorts;
 use crate::tls::CertSet;
 use crate::{agent, public, tls};
 
@@ -33,9 +34,16 @@ pub struct App {
     pub acme: Option<AcmeConfig>,
     pub data_dir: PathBuf,
     pub certs: CertSet,
+    pub tcp: TcpPorts,
     pub(crate) issuing: Arc<tokio::sync::Mutex<()>>,
     pub shutdown: CancellationToken,
     permits: Arc<Semaphore>,
+}
+
+impl App {
+    pub(crate) fn try_permit(&self) -> Option<OwnedSemaphorePermit> {
+        self.permits.clone().try_acquire_owned().ok()
+    }
 }
 
 pub struct ServerHandle {
@@ -59,6 +67,7 @@ impl App {
             acme: None,
             data_dir: std::env::temp_dir(),
             certs: test_certs(),
+            tcp: TcpPorts::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), None),
             issuing: Arc::new(tokio::sync::Mutex::new(())),
             shutdown: CancellationToken::new(),
             permits: Arc::new(Semaphore::new(1)),
@@ -118,6 +127,7 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
         acme: config.acme.clone(),
         data_dir: config.data_dir.clone(),
         certs,
+        tcp: TcpPorts::new(config.listen.ip(), config.tcp_ports),
         issuing: Arc::new(tokio::sync::Mutex::new(())),
         shutdown: shutdown.clone(),
         permits: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
@@ -125,6 +135,10 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
     info!(
         listen = %local_addr,
         quic = config.quic,
+        tcp_ports = config
+            .tcp_ports
+            .map(|(start, end)| format!("{start}-{end}"))
+            .unwrap_or_else(|| "off".to_string()),
         base_domain = %config.base_domain,
         database = config.database_kind(),
         "echom server listening"

@@ -27,6 +27,8 @@ pub struct Config {
     pub acme: Option<AcmeConfig>,
     /// Listen for agent sessions on UDP at the same address as `listen`.
     pub quic: bool,
+    /// Inclusive public port range for `echom tcp`. `None` refuses TCP tunnels.
+    pub tcp_ports: Option<(u16, u16)>,
 }
 
 /// ACME account and the names to put on the certificate.
@@ -83,6 +85,9 @@ struct FileConfig {
     admin_token: Option<String>,
     #[serde(default = "default_quic")]
     quic: bool,
+    /// Inclusive range, `10000-10020`. Absent refuses `echom tcp`.
+    #[serde(default)]
+    tcp_ports: Option<String>,
     #[serde(default)]
     acme: Option<FileAcme>,
 }
@@ -160,6 +165,7 @@ impl Config {
             admin_token,
             acme,
             quic: file.quic,
+            tcp_ports: file.tcp_ports.as_deref().map(parse_tcp_ports).transpose()?,
         })
     }
 
@@ -182,6 +188,21 @@ pub fn is_supported_database(url: &str) -> bool {
 
 fn default_quic() -> bool {
     true
+}
+
+fn parse_tcp_ports(value: &str) -> anyhow::Result<(u16, u16)> {
+    let (start, end) = value
+        .split_once('-')
+        .context("tcp_ports must be START-END, for example 10000-10020")?;
+    let start: u16 = start
+        .trim()
+        .parse()
+        .context("tcp_ports start is not a port")?;
+    let end: u16 = end.trim().parse().context("tcp_ports end is not a port")?;
+    if start == 0 || end < start {
+        bail!("tcp_ports must be a range of ports from 1 to 65535");
+    }
+    Ok((start, end))
 }
 
 pub fn sqlite_url(path: &Path) -> String {

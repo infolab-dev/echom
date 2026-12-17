@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use echom_cli::{connect_http, open_tunnel, Transport, TunnelOptions};
+use echom_cli::{connect_http, open_tunnel, Transport, TunnelKind, TunnelOptions};
 use echom_server::cert::write_dev_cert;
 use echom_server::config::sqlite_url;
 use echom_server::serve::start;
@@ -43,6 +43,7 @@ async fn serve() -> anyhow::Result<()> {
         admin_token: None,
         acme: None,
         quic: true,
+        tcp_ports: None,
     };
     let store = Store::open(&config.database_url).await?;
     store.migrate().await?;
@@ -118,6 +119,10 @@ async fn sample(transport: Transport) -> anyhow::Result<Report> {
         insecure: false,
         inspect: None,
         transport,
+        kind: TunnelKind::Http,
+        remote_port: None,
+        allow_ips: Vec::new(),
+        basic_auth: Vec::new(),
         shutdown: shutdown.clone(),
     })
     .await?;

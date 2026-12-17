@@ -102,10 +102,10 @@ async fn login(
 
 async fn sessions(State(state): State<AdminState>) -> Result<Json<SessionsBody>, ApiError> {
     let users = state.app.store.list_users().await.map_err(ApiError::from)?;
-    let sessions = state
-        .app
-        .router
-        .list(std::time::Instant::now())
+    let now = std::time::Instant::now();
+    let mut listed = state.app.router.list(now);
+    listed.extend(state.app.tcp.list(now));
+    let sessions = listed
         .into_iter()
         .map(|route| {
             let user = users
@@ -392,6 +392,7 @@ mod tests {
                     tunnel_id: "t".to_string(),
                     local_display: "127.0.0.1:3000".to_string(),
                     link: Link::inert(),
+                    allow: Vec::new(),
                 },
                 std::time::Instant::now(),
             )
