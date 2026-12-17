@@ -26,6 +26,9 @@ key_file = "certs/key.pem"
 # password = "from-the-acme-dns-registration"
 # fulldomain = "registration-id.acme.example"
 
+# Agent sessions also listen on UDP at the same address. Set false to use TLS only.
+quic = true
+
 # Seconds another user must wait before taking a hostname the previous
 # session just released. The same user can rebind immediately.
 grace_secs = 20

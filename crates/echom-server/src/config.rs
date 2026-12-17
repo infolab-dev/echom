@@ -25,6 +25,8 @@ pub struct Config {
     pub admin_token: Option<String>,
     /// When set, `serve` obtains `cert_file` from this ACME directory if it is missing or near expiry.
     pub acme: Option<AcmeConfig>,
+    /// Listen for agent sessions on UDP at the same address as `listen`.
+    pub quic: bool,
 }
 
 /// ACME account and the names to put on the certificate.
@@ -79,6 +81,8 @@ struct FileConfig {
     public_ips: Vec<String>,
     #[serde(default)]
     admin_token: Option<String>,
+    #[serde(default = "default_quic")]
+    quic: bool,
     #[serde(default)]
     acme: Option<FileAcme>,
 }
@@ -155,6 +159,7 @@ impl Config {
             public_ips,
             admin_token,
             acme,
+            quic: file.quic,
         })
     }
 
@@ -173,6 +178,10 @@ pub fn database_kind(url: &str) -> &'static str {
 
 pub fn is_supported_database(url: &str) -> bool {
     url.starts_with("sqlite:") || url.starts_with("postgres://") || url.starts_with("postgresql://")
+}
+
+fn default_quic() -> bool {
+    true
 }
 
 pub fn sqlite_url(path: &Path) -> String {

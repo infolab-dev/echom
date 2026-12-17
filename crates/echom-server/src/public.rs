@@ -5,7 +5,6 @@ use tokio::io::{copy_bidirectional, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::server::TlsStream;
-use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tracing::debug;
 
 use crate::serve::App;
@@ -27,9 +26,9 @@ pub async fn handle(mut tls: TlsStream<TcpStream>, app: App) -> anyhow::Result<(
         return Ok(());
     };
 
-    let opened = route.mux.open_stream().await;
+    let opened = route.link.open_stream().await;
     let mut remote = match opened {
-        Ok(stream) => stream.compat(),
+        Ok(stream) => stream,
         Err(err) => {
             debug!(%err, %sni, "failed to open tunnel stream");
             write_http(&mut tls, 502, "Bad Gateway", "tunnel unavailable\n").await?;

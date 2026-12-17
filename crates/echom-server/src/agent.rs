@@ -1,12 +1,15 @@
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use echom_proto::{read_msg, write_msg, ClientMsg, Mux, ServerMsg, PROTOCOL_VERSION};
+use echom_proto::{
+    read_msg, write_msg, AgentSession, ClientMsg, Link, Mux, PeerStreams, ServerMsg,
+    PROTOCOL_VERSION,
+};
 use rand::Rng;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::server::TlsStream;
-use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
+use tokio_util::compat::TokioAsyncReadCompatExt;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -20,16 +23,17 @@ const LABEL_ALPHABET: &[u8] = b"abcdefghjkmnpqrstvwxyz23456789";
 pub async fn handle(tls: TlsStream<TcpStream>, app: App) -> anyhow::Result<()> {
     let parts = Mux::start(tls.compat(), echom_proto::Mode::Server);
     let driver = parts.driver;
-    let mux = parts.mux;
-    let incoming = parts.incoming;
-
-    let result = session(&app, mux, incoming).await;
+    let result = session(&app, Link::tcp(parts.mux), PeerStreams::tcp(parts.incoming)).await;
     driver.abort();
     result
 }
 
-async fn session(app: &App, mux: Mux, mut incoming: echom_proto::Incoming) -> anyhow::Result<()> {
-    let control = timeout(HELLO_TIMEOUT, incoming.recv())
+pub async fn handle_quic(session_io: AgentSession, app: App) -> anyhow::Result<()> {
+    session(&app, session_io.link, session_io.incoming).await
+}
+
+async fn session(app: &App, link: Link, mut incoming: PeerStreams) -> anyhow::Result<()> {
+    let mut control = timeout(HELLO_TIMEOUT, incoming.recv())
         .await
         .context("timed out waiting for the agent control stream")?
         .context("agent closed before opening a control stream")?;
@@ -40,7 +44,6 @@ async fn session(app: &App, mux: Mux, mut incoming: echom_proto::Incoming) -> an
         while incoming.recv().await.is_some() {}
     });
 
-    let mut control = control.compat();
     let hello: ClientMsg = timeout(HELLO_TIMEOUT, read_msg(&mut control))
         .await
         .context("timed out waiting for hello")??;
@@ -121,7 +124,7 @@ async fn session(app: &App, mux: Mux, mut incoming: echom_proto::Incoming) -> an
             } => {
                 let response = bind(
                     app,
-                    &mux,
+                    &link,
                     &BindRequest {
                         session_id: &session_id,
                         user_id: &principal.user_id,
@@ -168,7 +171,7 @@ struct BindRequest<'a> {
     local_port: u16,
 }
 
-async fn bind(app: &App, mux: &Mux, request: &BindRequest<'_>) -> anyhow::Result<ServerMsg> {
+async fn bind(app: &App, link: &Link, request: &BindRequest<'_>) -> anyhow::Result<ServerMsg> {
     if request.tunnel_id.is_empty()
         || request.tunnel_id.len() > 64
         || !request
@@ -219,7 +222,7 @@ async fn bind(app: &App, mux: &Mux, request: &BindRequest<'_>) -> anyhow::Result
         session_id: request.session_id.to_string(),
         tunnel_id: request.tunnel_id.to_string(),
         local_display: format!("{}:{}", request.local_host, request.local_port),
-        mux: mux.clone(),
+        link: link.clone(),
     };
     if app.router.insert(&hostname, route, Instant::now()).is_err() {
         return Ok(err(request.request_id, "hostname is in use"));

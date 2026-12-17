@@ -1,19 +1,23 @@
 //! echom/1 wire protocol.
 //!
-//! One TLS connection carries a Yamux session. The agent opens a single control
-//! stream. The server opens one stream per public connection and then both sides
-//! copy bytes. The server never tells the agent which address to dial: the data
-//! preamble only names a tunnel the agent already created.
+//! An agent session is either TLS plus Yamux, or QUIC. Both carry the same
+//! frames: the agent opens one control stream, and the server opens one stream
+//! per public connection. The server never tells the agent which address to
+//! dial. The data preamble only names a tunnel the agent already created.
 
 mod control;
 mod data;
 mod error;
+mod link;
 mod mux;
+mod quic;
 
 pub use control::{read_msg, write_msg, ClientMsg, ServerMsg, PROTOCOL_VERSION};
 pub use data::{read_ack, read_preamble, write_ack, write_preamble};
 pub use error::ProtoError;
+pub use link::{Link, LinkError, LinkStream, PeerStreams};
 pub use mux::{Incoming, Mux, MuxError};
+pub use quic::{connect_agent, AgentEndpoint, AgentSession};
 pub use yamux::{Mode, Stream as MuxStream};
 
 /// ALPN for an agent session.

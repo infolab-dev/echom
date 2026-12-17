@@ -11,7 +11,7 @@ echom is one Rust process on the server and one Rust process on the developer ma
 
 Crates:
 
-- `echom-proto` — frames and the Yamux driver
+- `echom-proto` — frames, the Yamux driver, and the QUIC session
 - `echom-server` — listener, store, grants, router
 - `echom-cli` — config and `echom http`
 
@@ -28,13 +28,17 @@ Unknown names get `404` with the body `no tunnel`. A failed stream or ack gets `
 
 ## Agent session
 
-The agent connects with TLS and ALPN `echom/1`, then opens one Yamux control stream. Control frames are a big-endian length and a JSON body, at most 64 KiB.
+The agent prefers QUIC. The UDP socket is the same address as the TCP listener, and the ALPN is `echom/1`. Each QUIC stream carries the same frames a Yamux stream carries: the agent opens one control stream, and the server opens one stream per public connection. If the QUIC handshake does not finish within 700 ms, or the server was started with `quic = false`, the agent connects with TLS and Yamux instead. `--transport tcp` skips QUIC. `--transport quic` does not fall back.
+
+On TLS, the agent opens one Yamux control stream. Control frames are a big-endian length and a JSON body, at most 64 KiB.
 
 The first message is `hello` with protocol version 1 and the token. The server answers `hello_ok` with a session id and the base domain, or `hello_err`.
 
 `bind` asks for a hostname, or for a random one when the hostname is omitted. The agent chooses the tunnel id and remembers which local host and port that id means. The server never sends a dial address. On success the server answers `bind_ok` with the public URL.
 
-Each visitor causes the server to open a new Yamux stream. The preamble is version, kind, and the tunnel id. The agent acks and then copies bytes to the local port it stored for that id. Dropping the session removes its routes. The same user can bind the name again during the grace window. Another user cannot until that window ends. The default grace is 20 seconds.
+Each visitor causes the server to open a new stream on that agent session, whether the session is QUIC or Yamux. The preamble is version, kind, and the tunnel id. The agent acks and then copies bytes to the local port it stored for that id. Dropping the session removes its routes. The same user can bind the name again during the grace window. Another user cannot until that window ends. The default grace is 20 seconds.
+
+Visitors still arrive on TCP. The public splice does not parse HTTP and does not switch to QUIC. A localhost comparison of the two agent transports is in [measurements](measurements.md).
 
 TCP sockets use `TCP_NODELAY` and a 30 second keepalive.
 
@@ -71,6 +75,12 @@ SQLite runs in WAL mode with foreign keys and a 5 second busy timeout. The Postg
 When `[acme]` is set, `serve` obtains `cert_file` from that directory before it listens. A name starting with `*.` is authorized with DNS-01 through the configured acme-dns endpoint. Every other name is authorized with HTTP-01 on `http_listen`, which is a separate plain HTTP socket and is open only while the certificate is being issued. The TLS splice does not read those requests. The account key is stored under `data_dir` and is not logged. A certificate that expires within 14 days is renewed the next time the process starts.
 
 Binding a custom hostname while `[acme]` is set issues an exact HTTP-01 certificate into `{data_dir}/custom-certs/{hostname}/` and adds it to the SNI map. The handshake picks that certificate when the client name matches, and otherwise presents `cert_file`. Certificates already on disk are loaded at startup. Issuance is serialized so two binds do not share one HTTP-01 listener. The server does not request a wildcard certificate for a custom zone.
+
+## Inspector
+
+`echom http` listens on `127.0.0.1:4040` and shows the HTTP requests it forwarded. The page and its JSON stay in the agent process. Bodies are kept in memory, at most 64 KiB each and at most 100 exchanges. A WebSocket is recorded as the upgrade and then left alone. `--inspect` changes the loopback address. `--no-inspect` turns capture off. An address that is not loopback is rejected.
+
+The server does not parse these requests and does not write them to the database or the log.
 
 ## Limits
 

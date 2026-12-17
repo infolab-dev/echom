@@ -94,6 +94,20 @@ impl CertSet {
         config.alpn_protocols = vec![ALPN_AGENT.to_vec(), ALPN_HTTP.to_vec()];
         Ok(TlsAcceptor::from(Arc::new(config)))
     }
+
+    /// Certificate resolver for the agent QUIC listener.
+    ///
+    /// QUIC is TLS 1.3 only, and this listener speaks `echom/1`. Visitors stay
+    /// on the TCP acceptor.
+    pub fn agent_server_config(&self) -> anyhow::Result<rustls::ServerConfig> {
+        let mut config = ServerConfig::builder_with_provider(ring_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .context("TLS provider does not support TLS 1.3")?
+            .with_no_client_auth()
+            .with_cert_resolver(self.inner.clone());
+        config.alpn_protocols = vec![ALPN_AGENT.to_vec()];
+        Ok(config)
+    }
 }
 
 impl ResolvesServerCert for CertInner {

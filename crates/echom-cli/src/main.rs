@@ -1,8 +1,9 @@
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use echom_cli::{open_tunnel, ClientConfig, ConfigOverrides, TunnelOptions};
+use echom_cli::{open_tunnel, ClientConfig, ConfigOverrides, Transport, TunnelOptions};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Parser)]
@@ -46,6 +47,15 @@ struct HttpArgs {
     /// Skip certificate verification. Use a CA file instead when you can.
     #[arg(long)]
     insecure: bool,
+    /// Loopback address of the request inspector.
+    #[arg(long, default_value = "127.0.0.1:4040")]
+    inspect: SocketAddr,
+    /// Do not capture requests.
+    #[arg(long)]
+    no_inspect: bool,
+    /// How the agent reaches the server. `auto` tries QUIC, then TLS.
+    #[arg(long, value_enum, default_value = "auto")]
+    transport: Transport,
 }
 
 #[tokio::main]
@@ -81,6 +91,12 @@ async fn main() -> anyhow::Result<()> {
         hostname: args.domain,
         ca_pem: config.ca_pem,
         insecure: config.insecure,
+        inspect: if args.no_inspect {
+            None
+        } else {
+            Some(args.inspect)
+        },
+        transport: args.transport,
         shutdown,
     })
     .await?;
@@ -88,5 +104,8 @@ async fn main() -> anyhow::Result<()> {
         "https forwarding {} -> http://{}:{}",
         tunnel.public_url, args.host, args.port
     );
+    if let Some(url) = &tunnel.inspect_url {
+        println!("inspector {url}");
+    }
     tunnel.until_closed().await.context("tunnel closed")
 }

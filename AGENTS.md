@@ -18,7 +18,7 @@ echom is a self-hosted tunnel. `echom-server` terminates TLS on one port. `echom
 
 ## Layout
 
-- `crates/echom-proto` — control frames, data preamble, Yamux driver
+- `crates/echom-proto` — control frames, data preamble, Yamux and QUIC sessions
 - `crates/echom-server` — listener, store, grants, router, admin CLI
 - `crates/echom-cli` — `echom http`
 - `docs/` — architecture and configuration
@@ -35,11 +35,6 @@ cargo test --workspace
 
 ## Build order
 
-Shipped: workspace, `echom/1`, HTTP and WebSocket splice, tokens, ephemeral names, file certificates, SQLite and PostgreSQL, CLI admin, the apex admin panel (`admin_token`), ACME (DNS-01 for `*.` names, HTTP-01 for exact names), and custom hostnames (an exact HTTP-01 certificate, an optional `public_ips` check, and a one-label `*.zone` grant that rejects the neighboring user).
+Shipped: workspace, `echom/1`, HTTP and WebSocket splice, tokens, ephemeral names, file certificates, SQLite and PostgreSQL, CLI admin, the apex admin panel (`admin_token`), ACME (DNS-01 for `*.` names, HTTP-01 for exact names), custom hostnames (an exact HTTP-01 certificate, an optional `public_ips` check, and a one-label `*.zone` grant that rejects the neighboring user), the local inspector on `127.0.0.1:4040`, and QUIC agent sessions with a TLS fallback. The latency and idle-RSS figures are in `docs/measurements.md`.
 
-Next, in order:
-
-1. Local inspector on `127.0.0.1:4040`. Captured requests stay on the developer machine.
-2. QUIC with the same frames, plus a published latency and memory measurement.
-
-Do not start a later step by widening the hot path. QUIC and raw TCP tunnels wait until the admin and certificates are in place.
+The numbered build order is complete. TCP tunnels, a wildcard certificate for a custom zone, and a second server stay later. Do not start them by widening the hot path.

@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>echom inspector</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { margin: 0; font: 14px/1.45 ui-sans-serif, system-ui, sans-serif; }
+    header { padding: 16px 20px; border-bottom: 1px solid #8884; }
+    header p { margin: 4px 0 0; color: #888; }
+    main { display: grid; grid-template-columns: 320px 1fr; min-height: calc(100vh - 74px); }
+    ul { list-style: none; margin: 0; padding: 0; border-right: 1px solid #8884; }
+    li { padding: 10px 14px; border-bottom: 1px solid #8883; cursor: pointer; }
+    li.selected { background: #8882; }
+    .method { font-weight: 650; }
+    .muted { color: #888; }
+    section { padding: 16px 20px; overflow: auto; }
+    h2 { margin: 0 0 12px; font-size: 16px; }
+    pre { white-space: pre-wrap; word-break: break-word; background: #8881; padding: 10px; }
+    @media (max-width: 800px) {
+      main { grid-template-columns: 1fr; }
+      ul { border-right: 0; border-bottom: 1px solid #8884; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <strong>echom inspector</strong>
+    <p>These requests stay in this process. The server does not store them.</p>
+  </header>
+  <main>
+    <ul id="list"></ul>
+    <section id="detail"><p class="muted">Waiting for a request.</p></section>
+  </main>
+  <script>
+    let selected = null;
+    let latest = [];
+
+    function text(value) {
+      const node = document.createElement("span");
+      node.textContent = value;
+      return node;
+    }
+
+    function renderList() {
+      const list = document.getElementById("list");
+      list.replaceChildren();
+      if (latest.length === 0) {
+        const empty = document.createElement("li");
+        empty.className = "muted";
+        empty.textContent = "No requests yet.";
+        list.appendChild(empty);
+        return;
+      }
+      for (const item of latest) {
+        const row = document.createElement("li");
+        if (item.id === selected) row.classList.add("selected");
+        row.append(text(item.method + " " + item.path));
+        row.append(document.createElement("br"));
+        const meta = document.createElement("span");
+        meta.className = "muted";
+        const status = item.status == null ? "—" : String(item.status);
+        meta.textContent = status + " · " + item.duration_ms + " ms";
+        row.append(meta);
+        row.addEventListener("click", () => {
+          selected = item.id;
+          renderList();
+          renderDetail();
+        });
+        list.appendChild(row);
+      }
+    }
+
+    function headers(pairs) {
+      return pairs.map((pair) => pair.name + ": " + pair.value).join("\n");
+    }
+
+    function renderDetail() {
+      const detail = document.getElementById("detail");
+      const item = latest.find((entry) => entry.id === selected) || latest[0];
+      if (!item) {
+        detail.replaceChildren();
+        const waiting = document.createElement("p");
+        waiting.className = "muted";
+        waiting.textContent = "Waiting for a request.";
+        detail.appendChild(waiting);
+        return;
+      }
+      selected = item.id;
+      detail.replaceChildren();
+      const title = document.createElement("h2");
+      title.textContent = item.method + " " + item.path;
+      detail.appendChild(title);
+      const blocks = [
+        ["Status", item.status == null ? "no response" : String(item.status)],
+        ["Request headers", headers(item.request_headers) || "(none)"],
+        ["Request body", item.request_body || "(empty)"],
+        ["Response headers", headers(item.response_headers) || "(none)"],
+        ["Response body", item.response_body || "(empty)"]
+      ];
+      if (item.websocket) blocks.push(["Note", "WebSocket upgrade. Later frames are not stored."]);
+      if (item.request_truncated || item.response_truncated) {
+        blocks.push(["Note", "A body was longer than 64 KiB and the stored copy was cut."]);
+      }
+      for (const [label, value] of blocks) {
+        const heading = document.createElement("h3");
+        heading.textContent = label;
+        const pre = document.createElement("pre");
+        pre.textContent = value;
+        detail.append(heading, pre);
+      }
+    }
+
+    async function refresh() {
+      const response = await fetch("/api/requests");
+      latest = await response.json();
+      if (selected == null && latest[0]) selected = latest[0].id;
+      renderList();
+      renderDetail();
+    }
+
+    refresh();
+    setInterval(refresh, 1000);
+  </script>
+</body>
+</html>

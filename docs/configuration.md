@@ -20,6 +20,7 @@ Examples: [`examples/server.toml`](../examples/server.toml), [`examples/client.t
 | `public_ips` | no | Addresses a hostname outside `base_domain` must resolve to before it can be bound. Empty skips the check |
 | `admin_token` | no | When set, the base-domain apex serves the admin UI. Omit it to leave the apex as `no tunnel` |
 | `acme` | no | Table that makes `serve` obtain `cert_file` from an ACME directory. See below |
+| `quic` | no | Listen for agent sessions on UDP at `listen`. Default true. `false` leaves agents on TLS |
 
 `database_url` must start with `sqlite:`, `postgres://`, or `postgresql://`.
 
@@ -78,6 +79,8 @@ A hostname outside `base_domain` is a custom name. The grant is checked first. W
 When `server` is a hostname, `tls_name` defaults to that hostname. Connecting to `127.0.0.1:8443` still needs `tls_name` (or `--tls-name`) so SNI matches the certificate, for example `echom.test`.
 
 `--ca-file` on the command line replaces `ca_file` from the config. A path in the file is relative to the config file.
+
+`--transport` is `auto` (the default), `quic`, or `tcp`. `auto` gives the QUIC handshake 700 ms and then uses TLS. The server must be listening on UDP for QUIC. `quic = false` in the server config turns that socket off.
 
 ## DNS
 

@@ -2,7 +2,7 @@
 
 echom exposes a local HTTP port on a public HTTPS URL. You run the server on a VPS. A developer runs `echom http PORT` and gets a URL on your domain.
 
-This repository is the tunnel, both databases, the admin panel, and ACME issuance. QUIC and TCP tunnels are not in this version.
+This repository is the tunnel, both databases, the admin panel, and ACME issuance. The agent session is QUIC, with TLS as the fallback. A raw TCP tunnel is not in this version.
 
 ## What you get
 
@@ -11,8 +11,9 @@ This repository is the tunnel, both databases, the admin panel, and ACME issuanc
 - SQLite by default. Set `database_url` to PostgreSQL when you install the server.
 - Hostnames are granted per user: an exact name, a one-label wildcard such as `*.example.com`, or a random label under the base domain.
 - Set `admin_token` and the base-domain apex serves a panel for users, tokens, grants, and live sessions.
+- `echom http` serves a request inspector at `http://127.0.0.1:4040`. Captured requests stay on the developer machine.
 
-Public traffic is HTTP/1.1, including WebSocket and SSE. The server does not parse the request. It copies bytes after the TLS handshake, so the local server speaks HTTP/1.1 to its usual clients.
+Public traffic is HTTP/1.1, including WebSocket and SSE. The server does not parse the request. It copies bytes after the TLS handshake, so the local server speaks HTTP/1.1 to its usual clients. The agent tries QUIC first and falls back to TLS. `--transport tcp` or `--transport quic` selects one.
 
 ## Install
 
@@ -49,7 +50,7 @@ On the developer machine, trust `ca.pem` and save [`examples/client.toml`](examp
 echom http 3000
 ```
 
-With no `--domain`, the server mints one label under the base domain, for example `https://k7h2mq9c.echom.test:8443`. To hold a stable name, grant it first:
+With no `--domain`, the server mints one label under the base domain, for example `https://k7h2mq9c.echom.test:8443`. The same process prints an inspector URL, `http://127.0.0.1:4040` unless you pass `--inspect` or `--no-inspect`. The page lists requests that passed through this agent. The server still only copies bytes and does not store them. To hold a stable name, grant it first:
 
 ```sh
 ./target/release/echom-server grant --config examples/server.toml add --user alice --domain app.echom.test
@@ -104,7 +105,8 @@ The same actions are available from the CLI, which does not need `admin_token`.
 ## Not in this version
 
 - HTTP/2 on the public edge. Offering it would break the byte splice.
-- QUIC, raw TCP tunnels, and a local request inspector.
+- Publishing a raw TCP port. `echom http` forwards one local TCP port as HTTPS.
+- A wildcard certificate for a custom zone. A custom hostname gets its own exact certificate.
 
 ## Development
 
@@ -120,6 +122,7 @@ Set `ECHOM_TEST_POSTGRES` to a database URL to run the PostgreSQL store test as 
 
 - [Architecture](docs/architecture.md)
 - [Configuration](docs/configuration.md)
+- [Measurements](docs/measurements.md)
 
 ## License
 

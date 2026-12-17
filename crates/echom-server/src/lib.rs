@@ -1,7 +1,7 @@
 //! echom tunnel server.
 //!
 //! The process terminates TLS, authenticates agents, and splices each public
-//! connection onto a Yamux stream. SQLite is the default control-plane store.
+//! connection onto one stream of the agent session. SQLite is the default control-plane store.
 //! PostgreSQL is selected by `database_url` at startup. Neither is consulted
 //! while a request is being copied.
 

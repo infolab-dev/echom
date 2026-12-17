@@ -377,7 +377,7 @@ mod tests {
     use super::*;
     use crate::router::Route;
     use crate::store::Store;
-    use echom_proto::Mux;
+    use echom_proto::Link;
 
     async fn state() -> AdminState {
         let store = Store::open("sqlite::memory:").await.unwrap();
@@ -391,7 +391,7 @@ mod tests {
                     session_id: "s".to_string(),
                     tunnel_id: "t".to_string(),
                     local_display: "127.0.0.1:3000".to_string(),
-                    mux: Mux::inert(),
+                    link: Link::inert(),
                 },
                 std::time::Instant::now(),
             )

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use echom_proto::Mux;
+use echom_proto::Link;
 
 #[derive(Clone)]
 pub struct Route {
@@ -17,7 +17,7 @@ pub struct Route {
     pub session_id: String,
     pub tunnel_id: String,
     pub local_display: String,
-    pub mux: Mux,
+    pub link: Link,
 }
 
 struct Entry {
@@ -127,7 +127,7 @@ mod tests {
             session_id: session.to_string(),
             tunnel_id: format!("{session}-tunnel"),
             local_display: "127.0.0.1:3000".to_string(),
-            mux: Mux::inert(),
+            link: Link::inert(),
         }
     }
 

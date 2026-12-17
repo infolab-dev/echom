@@ -1,25 +1,39 @@
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{bail, Context};
 use echom_proto::{
-    read_msg, read_preamble, tune_tcp, write_ack, write_msg, ClientMsg, Mode, MuxStream, ServerMsg,
-    ALPN_AGENT, ALPN_HTTP, PROTOCOL_VERSION,
+    connect_agent, read_msg, read_preamble, tune_tcp, write_ack, write_msg, ClientMsg, Link, Mode,
+    Mux, PeerStreams, ServerMsg, ALPN_AGENT, ALPN_HTTP, PROTOCOL_VERSION,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
     ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme,
 };
-use tokio::io::copy_bidirectional;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
-use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
+use tokio_util::compat::TokioAsyncReadCompatExt;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 use uuid::Uuid;
+
+use crate::inspect::{Capture, Inspector, Store};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Transport {
+    /// Try QUIC, then TLS.
+    Auto,
+    /// QUIC only.
+    Quic,
+    /// TLS only.
+    Tcp,
+}
 
 pub struct TunnelOptions {
     pub server: String,
@@ -30,12 +44,16 @@ pub struct TunnelOptions {
     pub hostname: Option<String>,
     pub ca_pem: Option<Vec<u8>>,
     pub insecure: bool,
+    /// Loopback address for the local request inspector. `None` disables it.
+    pub inspect: Option<std::net::SocketAddr>,
+    pub transport: Transport,
     pub shutdown: CancellationToken,
 }
 
 pub struct Tunnel {
     pub public_url: String,
     pub hostname: String,
+    pub inspect_url: Option<String>,
     task: Option<JoinHandle<anyhow::Result<()>>>,
 }
 
@@ -59,25 +77,18 @@ impl Drop for Tunnel {
 }
 
 pub async fn open_tunnel(opts: TunnelOptions) -> anyhow::Result<Tunnel> {
-    let config = rustls_config(ALPN_AGENT, opts.ca_pem.as_deref(), opts.insecure)?;
-    let tcp = TcpStream::connect(&opts.server)
-        .await
-        .with_context(|| format!("failed to connect to {}", opts.server))?;
-    tune_tcp(&tcp)?;
-    let name = ServerName::try_from(opts.tls_name.clone())
-        .map_err(|_| anyhow::anyhow!("invalid tls name {}", opts.tls_name))?;
-    let tls = TlsConnector::from(config)
-        .connect(name, tcp)
-        .await
-        .context("TLS handshake with the echom server failed")?;
-
-    let parts = echom_proto::Mux::start(tls.compat(), Mode::Client);
-    let mut control = parts
-        .mux
+    let inspector = match opts.inspect {
+        Some(addr) => Some(Inspector::bind(addr).await?),
+        None => None,
+    };
+    let inspect_url = inspector.as_ref().map(|inspector| inspector.url.clone());
+    let captures = inspector.as_ref().map(|inspector| inspector.store_handle());
+    let connected = connect_session(&opts).await?;
+    let mut control = connected
+        .link
         .open_stream()
         .await
-        .context("failed to open the control stream")?
-        .compat();
+        .context("failed to open the control stream")?;
     write_msg(
         &mut control,
         &ClientMsg::Hello {
@@ -121,9 +132,12 @@ pub async fn open_tunnel(opts: TunnelOptions) -> anyhow::Result<Tunnel> {
     };
 
     let shutdown = opts.shutdown.clone();
-    let mut incoming = parts.incoming;
-    let driver = parts.driver;
+    let link = connected.link;
+    let mut incoming = connected.incoming;
+    let driver = connected.driver;
     let task = tokio::spawn(async move {
+        let _inspector = inspector;
+        let _link = link;
         let _control = control;
         let mut joins = JoinSet::new();
         let result = loop {
@@ -133,8 +147,9 @@ pub async fn open_tunnel(opts: TunnelOptions) -> anyhow::Result<Tunnel> {
                     match next {
                         Some(stream) => {
                             let targets = targets.clone();
+                            let captures = captures.clone();
                             joins.spawn(async move {
-                                if let Err(err) = proxy_stream(stream, targets).await {
+                                if let Err(err) = proxy_stream(stream, targets, captures).await {
                                     debug!(%err, "tunnel stream ended");
                                 }
                             });
@@ -145,21 +160,24 @@ pub async fn open_tunnel(opts: TunnelOptions) -> anyhow::Result<Tunnel> {
             }
         };
         joins.abort_all();
-        driver.abort();
+        if let Some(driver) = driver {
+            driver.abort();
+        }
         result
     });
     Ok(Tunnel {
         public_url,
         hostname,
+        inspect_url,
         task: Some(task),
     })
 }
 
 async fn proxy_stream(
-    stream: MuxStream,
+    mut stream: echom_proto::LinkStream,
     targets: Arc<Mutex<HashMap<String, (String, u16)>>>,
+    captures: Option<Store>,
 ) -> anyhow::Result<()> {
-    let mut stream = stream.compat();
     let tunnel_id = read_preamble(&mut stream).await?;
     let target = targets
         .lock()
@@ -174,7 +192,8 @@ async fn proxy_stream(
         Ok(mut local) => {
             let _ = tune_tcp(&local);
             write_ack(&mut stream, true).await?;
-            let _ = copy_bidirectional(&mut stream, &mut local).await;
+            let capture = captures.map(Capture::new);
+            let _ = splice(&mut stream, &mut local, capture).await;
             Ok(())
         }
         Err(_) => {
@@ -184,15 +203,141 @@ async fn proxy_stream(
     }
 }
 
+async fn splice(
+    visitor: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin),
+    local: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin),
+    mut capture: Option<Capture>,
+) -> anyhow::Result<()> {
+    let mut visitor_buf = [0u8; 8192];
+    let mut local_buf = [0u8; 8192];
+    let mut visitor_open = true;
+    let mut local_open = true;
+    while visitor_open || local_open {
+        tokio::select! {
+            result = visitor.read(&mut visitor_buf), if visitor_open => {
+                match result {
+                    Ok(0) | Err(_) => {
+                        visitor_open = false;
+                        let _ = local.shutdown().await;
+                    }
+                    Ok(n) => {
+                        if local.write_all(&visitor_buf[..n]).await.is_err() {
+                            break;
+                        }
+                        if let Some(capture) = capture.as_mut() {
+                            capture.observe_visitor(&visitor_buf[..n]);
+                        }
+                    }
+                }
+            }
+            result = local.read(&mut local_buf), if local_open => {
+                match result {
+                    Ok(0) | Err(_) => {
+                        local_open = false;
+                        let _ = visitor.shutdown().await;
+                    }
+                    Ok(n) => {
+                        if visitor.write_all(&local_buf[..n]).await.is_err() {
+                            break;
+                        }
+                        if let Some(capture) = capture.as_mut() {
+                            capture.observe_local(&local_buf[..n]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(capture) = capture.take() {
+        capture.finish();
+    }
+    Ok(())
+}
+
+struct Connected {
+    link: Link,
+    incoming: PeerStreams,
+    driver: Option<JoinHandle<()>>,
+}
+
+async fn connect_session(opts: &TunnelOptions) -> anyhow::Result<Connected> {
+    if opts.transport == Transport::Tcp {
+        return connect_tcp(opts).await;
+    }
+    let limit = if opts.transport == Transport::Quic {
+        Duration::from_secs(10)
+    } else {
+        Duration::from_millis(700)
+    };
+    match timeout(limit, connect_quic(opts)).await {
+        Ok(Ok(connected)) => Ok(connected),
+        Ok(Err(err)) if opts.transport == Transport::Auto => {
+            debug!(%err, "quic failed, using tls");
+            connect_tcp(opts).await
+        }
+        Ok(Err(err)) => Err(err),
+        Err(_) if opts.transport == Transport::Auto => {
+            debug!("quic timed out, using tls");
+            connect_tcp(opts).await
+        }
+        Err(_) => bail!("timed out connecting with quic"),
+    }
+}
+
+async fn connect_quic(opts: &TunnelOptions) -> anyhow::Result<Connected> {
+    let server = tokio::net::lookup_host(&opts.server)
+        .await
+        .with_context(|| format!("failed to resolve {}", opts.server))?
+        .next()
+        .with_context(|| format!("no address for {}", opts.server))?;
+    let crypto = rustls_config(ALPN_AGENT, opts.ca_pem.as_deref(), opts.insecure, true)?;
+    let session = connect_agent(server, &opts.tls_name, (*crypto).clone())
+        .await
+        .context("quic handshake failed")?;
+    Ok(Connected {
+        link: session.link,
+        incoming: session.incoming,
+        driver: None,
+    })
+}
+
+async fn connect_tcp(opts: &TunnelOptions) -> anyhow::Result<Connected> {
+    let config = rustls_config(ALPN_AGENT, opts.ca_pem.as_deref(), opts.insecure, false)?;
+    let tcp = TcpStream::connect(&opts.server)
+        .await
+        .with_context(|| format!("failed to connect to {}", opts.server))?;
+    tune_tcp(&tcp)?;
+    let name = ServerName::try_from(opts.tls_name.clone())
+        .map_err(|_| anyhow::anyhow!("invalid tls name {}", opts.tls_name))?;
+    let tls = TlsConnector::from(config)
+        .connect(name, tcp)
+        .await
+        .context("TLS handshake with the echom server failed")?;
+    let parts = Mux::start(tls.compat(), Mode::Client);
+    Ok(Connected {
+        link: Link::tcp(parts.mux),
+        incoming: PeerStreams::tcp(parts.incoming),
+        driver: Some(parts.driver),
+    })
+}
+
 pub fn rustls_config(
     alpn: &[u8],
     ca_pem: Option<&[u8]>,
     insecure: bool,
+    tls13_only: bool,
 ) -> anyhow::Result<Arc<ClientConfig>> {
     let provider = ring_provider();
-    let builder = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .context("TLS provider does not support the default protocol versions")?;
+    let versions = ClientConfig::builder_with_provider(provider);
+    let builder = if tls13_only {
+        versions
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .context("TLS provider does not support TLS 1.3")?
+    } else {
+        versions
+            .with_safe_default_protocol_versions()
+            .context("TLS provider does not support the default protocol versions")?
+    };
     let mut config = if insecure {
         builder
             .dangerous()
@@ -226,7 +371,7 @@ pub async fn connect_http(
     ca_pem: Option<&[u8]>,
     insecure: bool,
 ) -> anyhow::Result<tokio_rustls::client::TlsStream<TcpStream>> {
-    let config = rustls_config(ALPN_HTTP, ca_pem, insecure)?;
+    let config = rustls_config(ALPN_HTTP, ca_pem, insecure, false)?;
     let tcp = TcpStream::connect(server).await?;
     tune_tcp(&tcp)?;
     let name = ServerName::try_from(tls_name.to_string())

@@ -10,7 +10,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use echom_proto::{tune_tcp, ALPN_AGENT};
+use echom_proto::{tune_tcp, AgentEndpoint, ALPN_AGENT};
 
 use crate::config::{AcmeConfig, Config};
 use crate::router::Router;
@@ -98,6 +98,14 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
         .await
         .with_context(|| format!("failed to listen on {}", config.listen))?;
     let local_addr = listener.local_addr()?;
+    let quic = if config.quic {
+        Some(
+            AgentEndpoint::bind(local_addr, certs.agent_server_config()?)
+                .context("failed to bind the quic listener")?,
+        )
+    } else {
+        None
+    };
     let shutdown = CancellationToken::new();
     let app = App {
         base_domain: config.base_domain.clone(),
@@ -116,11 +124,12 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
     };
     info!(
         listen = %local_addr,
+        quic = config.quic,
         base_domain = %config.base_domain,
         database = config.database_kind(),
         "echom server listening"
     );
-    let task = tokio::spawn(async move { run(listener, acceptor, app).await });
+    let task = tokio::spawn(async move { run(listener, acceptor, quic, app).await });
     Ok(ServerHandle {
         local_addr,
         shutdown,
@@ -131,11 +140,30 @@ pub async fn start(config: Config) -> anyhow::Result<ServerHandle> {
 async fn run(
     listener: TcpListener,
     acceptor: tokio_rustls::TlsAcceptor,
+    quic: Option<AgentEndpoint>,
     app: App,
 ) -> anyhow::Result<()> {
     loop {
         tokio::select! {
             _ = app.shutdown.cancelled() => return Ok(()),
+            incoming = accept_quic(&quic) => {
+                if let Some(session) = incoming {
+                    let app = app.clone();
+                    let permit = match app.permits.clone().try_acquire_owned() {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            warn!("connection limit reached; dropping a quic agent");
+                            continue;
+                        }
+                    };
+                    tokio::spawn(async move {
+                        let _permit: OwnedSemaphorePermit = permit;
+                        if let Err(err) = agent::handle_quic(session, app).await {
+                            debug!(%err, "quic agent ended");
+                        }
+                    });
+                }
+            }
             accepted = listener.accept() => {
                 let (socket, peer) = accepted.context("accept failed")?;
                 if let Err(err) = tune_tcp(&socket) {
@@ -158,6 +186,16 @@ async fn run(
                 });
             }
         }
+    }
+}
+
+async fn accept_quic(quic: &Option<AgentEndpoint>) -> Option<echom_proto::AgentSession> {
+    match quic {
+        Some(endpoint) => match endpoint.accept().await {
+            Some(session) => Some(session),
+            None => std::future::pending().await,
+        },
+        None => std::future::pending().await,
     }
 }
 
