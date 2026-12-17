@@ -13,7 +13,10 @@ use tokio_util::compat::TokioAsyncReadCompatExt;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::access::{decide_bind, dns_points_here, normalize_hostname, suffix_pattern, under_base};
+use crate::access::{
+    decide_bind, decide_wildcard_bind, dns_points_here, normalize_hostname, parse_grant_pattern,
+    suffix_pattern, under_base,
+};
 use crate::router::Route;
 use crate::serve::App;
 
@@ -205,6 +208,12 @@ async fn bind(app: &App, link: &Link, request: &BindRequest<'_>) -> anyhow::Resu
     if request.kind == TunnelKind::Tcp {
         return bind_tcp(app, link, request, allow).await;
     }
+    if let Some(raw) = request.hostname {
+        let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+        if trimmed.starts_with("*.") {
+            return bind_wildcard(app, link, request, &trimmed, allow).await;
+        }
+    }
     let hostname = match request.hostname {
         Some(hostname) => match normalize_hostname(hostname) {
             Ok(hostname) => hostname,
@@ -344,6 +353,53 @@ pub fn public_url(hostname: &str, port: u16) -> String {
     } else {
         format!("https://{hostname}:{port}")
     }
+}
+
+async fn bind_wildcard(
+    app: &App,
+    link: &Link,
+    request: &BindRequest<'_>,
+    raw: &str,
+    allow: Vec<AllowNet>,
+) -> anyhow::Result<ServerMsg> {
+    let pattern = match parse_grant_pattern(raw) {
+        Ok(pattern) => pattern,
+        Err(message) => return Ok(err(request.request_id, message)),
+    };
+    let owner = app.store.grant_owner(&pattern).await?;
+    if let Err(message) = decide_wildcard_bind(
+        &pattern,
+        &app.base_domain,
+        request.user_id,
+        owner.as_deref(),
+    ) {
+        return Ok(err(request.request_id, message));
+    }
+    if !app.certs.has_name(&pattern) {
+        return Ok(err(
+            request.request_id,
+            "a wildcard certificate for this name is not loaded",
+        ));
+    }
+    let route = Route {
+        user_id: request.user_id.to_string(),
+        session_id: request.session_id.to_string(),
+        tunnel_id: request.tunnel_id.to_string(),
+        local_display: format!("{}:{}", request.local_host, request.local_port),
+        link: link.clone(),
+        allow,
+    };
+    if app.router.insert(&pattern, route, Instant::now()).is_err() {
+        return Ok(err(request.request_id, "hostname is in use"));
+    }
+    let public_url = public_url(&pattern, app.public_port);
+    info!(%pattern, %public_url, session_id = request.session_id, "wildcard tunnel bound");
+    Ok(ServerMsg::BindOk {
+        request_id: request.request_id.to_string(),
+        tunnel_id: request.tunnel_id.to_string(),
+        hostname: pattern,
+        public_url,
+    })
 }
 
 async fn bind_tcp(

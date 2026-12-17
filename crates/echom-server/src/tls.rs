@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::Path;
@@ -10,6 +10,9 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
+use x509_parser::certificate::X509Certificate;
+use x509_parser::extensions::GeneralName;
+use x509_parser::prelude::FromDer;
 
 use echom_proto::{ALPN_AGENT, ALPN_HTTP};
 
@@ -24,6 +27,8 @@ pub struct CertSet {
 
 struct CertInner {
     default: Arc<CertifiedKey>,
+    /// DNS names on the default certificate, including a loaded `*.zone`.
+    default_names: HashSet<String>,
     custom: RwLock<HashMap<String, Arc<CertifiedKey>>>,
 }
 
@@ -41,12 +46,27 @@ impl std::fmt::Debug for CertInner {
 impl CertSet {
     pub fn open(cert_file: &Path, key_file: &Path) -> anyhow::Result<Self> {
         let default = certified(cert_file, key_file)?;
+        let default_names = dns_names(&default);
         Ok(Self {
             inner: Arc::new(CertInner {
                 default: Arc::new(default),
+                default_names,
                 custom: RwLock::new(HashMap::new()),
             }),
         })
+    }
+
+    /// True when `name` is a DNS SAN of the default certificate or of a loaded custom one.
+    pub fn has_name(&self, name: &str) -> bool {
+        let name = name.to_ascii_lowercase();
+        if self.inner.default_names.contains(&name) {
+            return true;
+        }
+        self.inner
+            .custom
+            .read()
+            .expect("certificate map")
+            .contains_key(&name)
     }
 
     /// Load `dir/<hostname>/cert.pem` and `key.pem` for names issued earlier.
@@ -77,11 +97,15 @@ impl CertSet {
 
     pub fn insert(&self, hostname: &str, cert_file: &Path, key_file: &Path) -> anyhow::Result<()> {
         let certified = certified(cert_file, key_file)?;
-        self.inner
-            .custom
-            .write()
-            .expect("certificate map")
-            .insert(hostname.to_ascii_lowercase(), Arc::new(certified));
+        let mut names = dns_names(&certified);
+        if names.is_empty() {
+            names.insert(hostname.to_ascii_lowercase());
+        }
+        let certified = Arc::new(certified);
+        let mut custom = self.inner.custom.write().expect("certificate map");
+        for name in names {
+            custom.insert(name, certified.clone());
+        }
         Ok(())
     }
 
@@ -112,18 +136,42 @@ impl CertSet {
 
 impl ResolvesServerCert for CertInner {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        if let Some(name) = client_hello.server_name() {
-            if let Some(cert) = self
-                .custom
-                .read()
-                .expect("certificate map")
-                .get(&name.to_ascii_lowercase())
-            {
+        let Some(name) = client_hello.server_name() else {
+            return Some(self.default.clone());
+        };
+        let name = name.to_ascii_lowercase();
+        let custom = self.custom.read().expect("certificate map");
+        if let Some(cert) = custom.get(&name) {
+            return Some(cert.clone());
+        }
+        // One label only: shop.example.com sees *.example.com, not a.b.example.com.
+        if let Some(pattern) = crate::access::suffix_pattern(&name) {
+            if let Some(cert) = custom.get(&pattern) {
                 return Some(cert.clone());
             }
         }
         Some(self.default.clone())
     }
+}
+
+fn dns_names(certified: &CertifiedKey) -> HashSet<String> {
+    let Some(leaf) = certified.cert.first() else {
+        return HashSet::new();
+    };
+    let Ok((_, cert)) = X509Certificate::from_der(leaf.as_ref()) else {
+        return HashSet::new();
+    };
+    let Ok(Some(ext)) = cert.subject_alternative_name() else {
+        return HashSet::new();
+    };
+    ext.value
+        .general_names
+        .iter()
+        .filter_map(|name| match name {
+            GeneralName::DNSName(dns) => Some((*dns).to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn certified(cert_file: &Path, key_file: &Path) -> anyhow::Result<CertifiedKey> {
@@ -239,6 +287,80 @@ mod tests {
         assert!(!base.iter().any(|name| name == "shop.example.com"));
     }
 
+    #[tokio::test]
+    async fn a_loaded_wildcard_covers_one_label_and_an_exact_certificate_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "echom test ca");
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        fs::write(&ca_path, ca.pem()).unwrap();
+        let (base_cert, base_key) = leaf(
+            &ca,
+            &ca_key,
+            &["echom.test".to_string(), "*.echom.test".to_string()],
+            dir.path(),
+            "base",
+        );
+        let (wild_cert, wild_key) = leaf(
+            &ca,
+            &ca_key,
+            &["*.example.com".to_string()],
+            dir.path(),
+            "wild",
+        );
+        let (shop_cert, shop_key) = leaf(
+            &ca,
+            &ca_key,
+            &["shop.example.com".to_string()],
+            dir.path(),
+            "shop",
+        );
+        let set = CertSet::open(&base_cert, &base_key).unwrap();
+        assert!(!set.has_name("*.example.com"));
+        set.insert("example.com", &wild_cert, &wild_key).unwrap();
+        assert!(set.has_name("*.example.com"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = set.acceptor().unwrap();
+        let acceptor_task = acceptor.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor_task.clone();
+                tokio::spawn(async move {
+                    let mut tls = acceptor.accept(socket).await.unwrap();
+                    let mut buf = [0u8; 8];
+                    let _ = tls.read(&mut buf).await;
+                });
+            }
+        });
+
+        let shop = peer_sans(addr, "shop.example.com", &ca_path).await;
+        assert_eq!(shop, vec!["*.example.com".to_string()]);
+        let nested = handshake_error(addr, "a.b.example.com", &ca_path).await;
+        assert!(nested.contains("*.echom.test"), "{nested}");
+        assert!(!nested.contains("*.example.com"), "{nested}");
+
+        set.insert("shop.example.com", &shop_cert, &shop_key)
+            .unwrap();
+        let exact = peer_sans(addr, "shop.example.com", &ca_path).await;
+        assert_eq!(exact, vec!["shop.example.com".to_string()]);
+        let other = peer_sans(addr, "other.example.com", &ca_path).await;
+        assert_eq!(other, vec!["*.example.com".to_string()]);
+    }
+
     fn leaf(
         ca: &rcgen::Certificate,
         ca_key: &KeyPair,
@@ -294,5 +416,24 @@ mod tests {
             .collect::<Vec<_>>();
         names.sort();
         names
+    }
+
+    async fn handshake_error(addr: std::net::SocketAddr, sni: &str, ca_file: &Path) -> String {
+        let mut roots = RootCertStore::empty();
+        for cert in load_certs(ca_file).unwrap() {
+            roots.add(cert).unwrap();
+        }
+        let client = ClientConfig::builder_with_provider(ring_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let name = ServerName::try_from(sni.to_string()).unwrap();
+        let err = tokio_rustls::TlsConnector::from(Arc::new(client))
+            .connect(name, tcp)
+            .await
+            .unwrap_err();
+        format!("{err:?}")
     }
 }

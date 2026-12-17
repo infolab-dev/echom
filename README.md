@@ -108,10 +108,11 @@ The same actions are available from the CLI, which does not need `admin_token`.
 
 `echom tcp 22` forwards raw bytes to a port the server picks from `tcp_ports`. `--remote-port 10022` asks for that port. `--allow-ip` works on TCP tunnels too. Basic auth does not: it is an HTTP header.
 
+`echom http 3000 --domain '*.example.com'` is one endpoint for that zone when a certificate containing `*.example.com` is already loaded. An exact hostname still wins over the wildcard.
+
 ## Not in this version
 
 - HTTP/2 on the public edge. Offering it would break the byte splice.
-- A wildcard certificate for a custom zone. A custom hostname gets its own exact certificate.
 
 ## Development
 

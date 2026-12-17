@@ -106,6 +106,32 @@ pub fn base_label<'a>(hostname: &'a str, base_domain: &str) -> Option<&'a str> {
     Some(label)
 }
 
+/// `*.zone` may be one endpoint only when this user owns that grant.
+///
+/// The zone is a custom domain. It does not cover the instance base domain,
+/// and it is one label deep: `*.example.com` is not `*.com`.
+pub fn decide_wildcard_bind(
+    pattern: &str,
+    base_domain: &str,
+    user_id: &str,
+    owner: Option<&str>,
+) -> Result<(), &'static str> {
+    let Some(zone) = pattern.strip_prefix("*.") else {
+        return Err("invalid hostname");
+    };
+    if !zone.contains('.') {
+        return Err("wildcard must cover a domain");
+    }
+    if zone == base_domain || under_base(zone, base_domain) {
+        return Err("a wildcard endpoint cannot cover the base domain");
+    }
+    match owner {
+        Some(owner) if owner == user_id => Ok(()),
+        Some(_) => Err("hostname is granted to another user"),
+        None => Err("hostname is not granted to this user"),
+    }
+}
+
 pub fn decide_bind(
     hostname: &str,
     base_domain: &str,
@@ -216,6 +242,21 @@ mod tests {
         assert_eq!(suffix_pattern(nested).as_deref(), Some("*.b.example.com"));
         let err = decide_bind(nested, "echom.test", "user", false, None, None).unwrap_err();
         assert_eq!(err, "hostname is not granted to this user");
+    }
+
+    #[test]
+    fn wildcard_endpoint_needs_the_zone_grant_and_stays_off_the_base_domain() {
+        decide_wildcard_bind("*.example.com", "echom.test", "alice", Some("alice")).unwrap();
+        let err =
+            decide_wildcard_bind("*.example.com", "echom.test", "bob", Some("alice")).unwrap_err();
+        assert_eq!(err, "hostname is granted to another user");
+        let err = decide_wildcard_bind("*.example.com", "echom.test", "alice", None).unwrap_err();
+        assert_eq!(err, "hostname is not granted to this user");
+        let err =
+            decide_wildcard_bind("*.echom.test", "echom.test", "alice", Some("alice")).unwrap_err();
+        assert_eq!(err, "a wildcard endpoint cannot cover the base domain");
+        let err = decide_wildcard_bind("*.com", "echom.test", "alice", Some("alice")).unwrap_err();
+        assert_eq!(err, "wildcard must cover a domain");
     }
 
     #[test]

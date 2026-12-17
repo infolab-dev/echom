@@ -36,7 +36,7 @@ pub fn write_dev_cert_with(
     }
     let mut names = vec![domain.clone(), format!("*.{domain}")];
     for name in extra {
-        names.push(normalize_hostname(name).map_err(anyhow::Error::msg)?);
+        names.push(certificate_name(name)?);
     }
     fs::create_dir_all(out_dir)
         .with_context(|| format!("failed to create {}", out_dir.display()))?;
@@ -74,6 +74,18 @@ pub fn write_dev_cert_with(
         cert_pem,
         key_pem,
     })
+}
+
+fn certificate_name(input: &str) -> anyhow::Result<String> {
+    let raw = input.trim().trim_end_matches('.').to_ascii_lowercase();
+    if let Some(rest) = raw.strip_prefix("*.") {
+        let zone = normalize_hostname(rest).map_err(anyhow::Error::msg)?;
+        if !zone.contains('.') {
+            anyhow::bail!("wildcard needs a domain");
+        }
+        return Ok(format!("*.{zone}"));
+    }
+    normalize_hostname(&raw).map_err(anyhow::Error::msg)
 }
 
 pub(crate) fn write_secret(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {

@@ -32,7 +32,7 @@ struct HttpArgs {
     port: u16,
     #[command(flatten)]
     common: CommonArgs,
-    /// Hostname to request. Omit it for a random subdomain.
+    /// Hostname to request. `*.example.com` is one endpoint for that zone when a wildcard certificate is loaded. Omit it for a random subdomain.
     #[arg(long)]
     domain: Option<String>,
     /// Loopback address of the request inspector.

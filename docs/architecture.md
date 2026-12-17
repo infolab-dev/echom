@@ -80,6 +80,8 @@ When `[acme]` is set, `serve` obtains `cert_file` from that directory before it 
 
 Binding a custom hostname while `[acme]` is set issues an exact HTTP-01 certificate into `{data_dir}/custom-certs/{hostname}/` and adds it to the SNI map. The handshake picks that certificate when the client name matches, and otherwise presents `cert_file`. Certificates already on disk are loaded at startup. Issuance is serialized so two binds do not share one HTTP-01 listener. The server does not request a wildcard certificate for a custom zone.
 
+If a loaded certificate already contains `*.example.com`, either as a name on `cert_file` or as a DNS name in `custom-certs`, the owner of the grant `*.example.com` can bind that pattern. One tunnel then receives every one-label name under the zone. `shop.example.com` and `other.example.com` share it. `a.b.example.com` does not. An exact route, including one held through the grace period, is used instead of the wildcard. The pattern cannot cover the base domain. The server does not check DNS or issue a certificate for the pattern.
+
 ## Inspector
 
 `echom http` listens on `127.0.0.1:4040` and shows the HTTP requests it forwarded. The page and its JSON stay in the agent process. Bodies are kept in memory, at most 64 KiB each and at most 100 exchanges. A WebSocket is recorded as the upgrade and then left alone. `--inspect` changes the loopback address. `--no-inspect` turns capture off. An address that is not loopback is rejected.

@@ -63,7 +63,7 @@ fulldomain = "registration-id.acme.example"
 
 `serve` requests a certificate when `cert_file` is missing or expires within 14 days, writes it, and then listens with that file. The next renewal happens the next time the process starts.
 
-A hostname outside `base_domain` is a custom name. The grant is checked first. When `public_ips` is set, at least one address from DNS must be in that list. When `[acme]` is set, the bind then requests an HTTP-01 certificate for that exact hostname and stores it under `{data_dir}/custom-certs/{hostname}/`. That file does not replace `cert_file`. Later connections present it for that SNI and keep the base certificate for every other name. `http_listen` must be reachable by the CA for the new name. A one-label grant `*.example.com` does not by itself request a wildcard certificate.
+A hostname outside `base_domain` is a custom name. The grant is checked first. When `public_ips` is set, at least one address from DNS must be in that list. When `[acme]` is set, the bind then requests an HTTP-01 certificate for that exact hostname and stores it under `{data_dir}/custom-certs/{hostname}/`. That file does not replace `cert_file`. Later connections present it for that SNI and keep the base certificate for every other name. `http_listen` must be reachable by the CA for the new name. A one-label grant `*.example.com` does not by itself request a wildcard certificate. When a certificate that contains that name is already loaded, `echom http --domain '*.example.com'` is one endpoint for every single label under the zone. Quote the pattern so the shell does not expand it. A name under the base domain cannot be bound this way.
 
 ## Client
 

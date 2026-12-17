@@ -85,7 +85,18 @@ impl Router {
     pub fn lookup(&self, hostname: &str, now: Instant) -> Option<Route> {
         let mut map = self.inner.lock().expect("router lock");
         gc(&mut map, now);
-        map.get(hostname)
+        if let Some(entry) = map.get(hostname) {
+            if entry.live {
+                return Some(entry.route.clone());
+            }
+            // An exact name in its grace period stays reserved. The wildcard
+            // endpoint must not serve it for another user.
+            if entry.blocks(now) {
+                return None;
+            }
+        }
+        let pattern = crate::access::suffix_pattern(hostname)?;
+        map.get(&pattern)
             .filter(|entry| entry.live)
             .map(|entry| entry.route.clone())
     }
@@ -164,6 +175,43 @@ mod tests {
         assert_eq!(
             router.lookup("app.echom.test", later).unwrap().user_id,
             "bob"
+        );
+    }
+
+    #[test]
+    fn a_wildcard_route_covers_one_label_and_an_exact_name_wins() {
+        let router = Router::default();
+        let now = Instant::now();
+        router
+            .insert("*.example.com", route("alice", "wild"), now)
+            .unwrap();
+        assert_eq!(
+            router.lookup("shop.example.com", now).unwrap().session_id,
+            "wild"
+        );
+        assert_eq!(
+            router.lookup("other.example.com", now).unwrap().session_id,
+            "wild"
+        );
+        assert!(router.lookup("a.b.example.com", now).is_none());
+
+        router
+            .insert("www.example.com", route("bob", "exact"), now)
+            .unwrap();
+        assert_eq!(
+            router.lookup("www.example.com", now).unwrap().session_id,
+            "exact"
+        );
+        assert_eq!(
+            router.lookup("shop.example.com", now).unwrap().session_id,
+            "wild"
+        );
+
+        router.drain_session("exact", now, Duration::from_secs(20));
+        assert!(router.lookup("www.example.com", now).is_none());
+        assert_eq!(
+            router.lookup("shop.example.com", now).unwrap().session_id,
+            "wild"
         );
     }
 }

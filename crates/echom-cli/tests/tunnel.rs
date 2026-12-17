@@ -957,6 +957,181 @@ async fn http_policy_tunnel(
     )
 }
 
+#[tokio::test]
+async fn a_loaded_wildcard_certificate_is_one_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let certs =
+        write_dev_cert_with("echom.test", &["*.example.com"], &dir.path().join("certs")).unwrap();
+    let db_path = dir.path().join("echom.db");
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        base_domain: "echom.test".to_string(),
+        data_dir: dir.path().join("data"),
+        database_url: sqlite_url(&db_path),
+        cert_file: certs.cert_pem,
+        key_file: certs.key_pem,
+        grace: Duration::from_secs(20),
+        public_ips: Vec::new(),
+        admin_token: None,
+        acme: None,
+        quic: false,
+        tcp_ports: None,
+    };
+    let store = Store::open(&config.database_url).await.unwrap();
+    store.migrate().await.unwrap();
+    store.create_user("alice", false).await.unwrap();
+    store.create_user("bob", false).await.unwrap();
+    let alice = store.create_token("alice", "laptop").await.unwrap();
+    let bob = store.create_token("bob", "laptop").await.unwrap();
+    store.add_grant("alice", "*.example.com").await.unwrap();
+    store.add_grant("bob", "www.example.com").await.unwrap();
+    drop(store);
+    let server = start(config).await.unwrap();
+    let wild = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let wild_addr = wild.local_addr().unwrap();
+    let exact = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let exact_addr = exact.local_addr().unwrap();
+    tokio::spawn(reply(wild, "wild-ok"));
+    tokio::spawn(reply(exact, "exact-ok"));
+    let ca_pem = std::fs::read(&certs.ca_pem).unwrap();
+    let server_addr = server.local_addr.to_string();
+    let zone = open_tunnel(endpoint(
+        &server_addr,
+        &alice,
+        wild_addr,
+        Some("*.example.com".to_string()),
+        &ca_pem,
+    ))
+    .await
+    .unwrap();
+    assert!(
+        zone.public_url.contains("*.example.com"),
+        "{}",
+        zone.public_url
+    );
+    let shop = http_get(&server_addr, "shop.example.com", &ca_pem).await;
+    let other = http_get(&server_addr, "other.example.com", &ca_pem).await;
+    assert!(shop.contains("wild-ok"), "{shop}");
+    assert!(other.contains("wild-ok"), "{other}");
+
+    let www = open_tunnel(endpoint(
+        &server_addr,
+        &bob,
+        exact_addr,
+        Some("www.example.com".to_string()),
+        &ca_pem,
+    ))
+    .await
+    .unwrap();
+    let body = http_get(&server_addr, &www.hostname, &ca_pem).await;
+    assert!(body.contains("exact-ok"), "{body}");
+    let still = http_get(&server_addr, "shop.example.com", &ca_pem).await;
+    assert!(still.contains("wild-ok"), "{still}");
+    drop(zone);
+    drop(www);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_wildcard_endpoint_requires_the_certificate_and_skips_the_base_domain() {
+    let dir = tempfile::tempdir().unwrap();
+    let certs = write_dev_cert("echom.test", &dir.path().join("certs")).unwrap();
+    let db_path = dir.path().join("echom.db");
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        base_domain: "echom.test".to_string(),
+        data_dir: dir.path().join("data"),
+        database_url: sqlite_url(&db_path),
+        cert_file: certs.cert_pem,
+        key_file: certs.key_pem,
+        grace: Duration::from_secs(20),
+        public_ips: Vec::new(),
+        admin_token: None,
+        acme: None,
+        quic: false,
+        tcp_ports: None,
+    };
+    let store = Store::open(&config.database_url).await.unwrap();
+    store.migrate().await.unwrap();
+    store.create_user("alice", true).await.unwrap();
+    let token = store.create_token("alice", "laptop").await.unwrap();
+    store.add_grant("alice", "*.example.com").await.unwrap();
+    store.add_grant("alice", "*.echom.test").await.unwrap();
+    drop(store);
+    let server = start(config).await.unwrap();
+    let ca_pem = std::fs::read(&certs.ca_pem).unwrap();
+    let server_addr = server.local_addr.to_string();
+    let missing = open_tunnel(endpoint(
+        &server_addr,
+        &token,
+        "127.0.0.1:9".parse().unwrap(),
+        Some("*.example.com".to_string()),
+        &ca_pem,
+    ))
+    .await;
+    assert_refused(missing, "not loaded");
+    let base = open_tunnel(endpoint(
+        &server_addr,
+        &token,
+        "127.0.0.1:9".parse().unwrap(),
+        Some("*.echom.test".to_string()),
+        &ca_pem,
+    ))
+    .await;
+    assert_refused(base, "base domain");
+    server.shutdown().await.unwrap();
+}
+
+fn endpoint(
+    server: &str,
+    token: &str,
+    upstream: std::net::SocketAddr,
+    hostname: Option<String>,
+    ca_pem: &[u8],
+) -> TunnelOptions {
+    TunnelOptions {
+        server: server.to_string(),
+        tls_name: "echom.test".to_string(),
+        token: token.to_string(),
+        local_host: upstream.ip().to_string(),
+        local_port: upstream.port(),
+        hostname,
+        ca_pem: Some(ca_pem.to_vec()),
+        insecure: false,
+        inspect: None,
+        transport: Transport::Tcp,
+        kind: TunnelKind::Http,
+        remote_port: None,
+        allow_ips: Vec::new(),
+        basic_auth: Vec::new(),
+        shutdown: CancellationToken::new(),
+    }
+}
+
+async fn reply(listener: TcpListener, body: &'static str) {
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            break;
+        };
+        let body = body.as_bytes();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            let Ok(n) = socket.read(&mut buf).await else {
+                return;
+            };
+            if n == 0 {
+                return;
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(body).await;
+        });
+    }
+}
+
 fn tcp_port(url: &str) -> u16 {
     url.rsplit(':').next().unwrap().parse().unwrap()
 }
