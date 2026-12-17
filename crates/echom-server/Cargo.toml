@@ -24,6 +24,7 @@ clap.workspace = true
 http-body-util = "0.1"
 httparse = "1"
 hyper = { version = "1", features = ["http1", "server"] }
+include_dir = "0.7"
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "service", "tokio"] }
 instant-acme = { version = "=0.8.4", default-features = false, features = ["hyper-rustls", "rcgen", "ring"] }
 echom-proto.workspace = true

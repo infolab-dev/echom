@@ -1,0 +1,562 @@
+import { useEffect, useState, type FormEvent } from "react";
+import {
+  api,
+  endpointUrl,
+  quoteDomain,
+  type Domain,
+  type Grant,
+  type Me,
+  type Project,
+  type Session,
+  type Settings,
+  type Token,
+  type User,
+} from "./api";
+import { Cli, Copy, ErrorText, Page, Status } from "./ui";
+
+function useLoad<T>(path: string) {
+  const [data, setData] = useState<T | null>(null);
+  const [error, setError] = useState("");
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    let gone = false;
+    api<T>(path)
+      .then((value) => {
+        if (!gone) setData(value);
+      })
+      .catch((err: unknown) => {
+        if (!gone) setError(err instanceof Error ? err.message : "Request failed");
+      });
+    return () => {
+      gone = true;
+    };
+  }, [path, tick]);
+  return { data, error, setError, reload: () => setTick((value) => value + 1) };
+}
+
+export function Endpoints({ me }: { me: Me }) {
+  const live = useLoad<{ sessions: Session[] }>("/api/sessions");
+  const grants = useLoad<{ grants: Grant[] }>("/api/grants");
+  const sessions = live.data?.sessions ?? [];
+  const names = grants.data?.grants ?? [];
+  return (
+    <Page title="Endpoints" lede="Tunnels connected to this instance, and the hostnames you can start.">
+      <ErrorText>{live.error || grants.error}</ErrorText>
+      {sessions.length === 0 ? (
+        <div className="empty">
+          <h2>No endpoints yet</h2>
+          <p>Start an agent with an authtoken. The public URL shows up here while it is connected.</p>
+          <Cli command="echom http 3000" />
+        </div>
+      ) : (
+        <div className="panel">
+          <table>
+            <thead>
+              <tr>
+                <th>Status</th>
+                <th>Endpoint</th>
+                <th>Agent</th>
+                <th>Upstream</th>
+              </tr>
+            </thead>
+            <tbody>
+              {sessions.map((item) => {
+                const url = endpointUrl(item.hostname, me.base_domain);
+                return (
+                  <tr key={`${item.hostname}-${item.user}-${item.local}`}>
+                    <td><Status live={item.live} /></td>
+                    <td>
+                      <div className="url">
+                        <span className="mono">{url}</span>
+                        <Copy text={url} />
+                      </div>
+                    </td>
+                    <td>{item.user}</td>
+                    <td className="mono">{item.local}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {names.length > 0 ? (
+        <div className="panel">
+          <h2>Your hostnames</h2>
+          <table>
+            <thead>
+              <tr>
+                <th>Hostname</th>
+                <th>Start</th>
+              </tr>
+            </thead>
+            <tbody>
+              {names.map((grant) => (
+                <tr key={grant.pattern}>
+                  <td className="mono">{grant.pattern}</td>
+                  <td><Cli command={`echom http 3000 --domain ${quoteDomain(grant.pattern)}`} /></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
+    </Page>
+  );
+}
+
+export function Domains({ me }: { me: Me }) {
+  const loaded = useLoad<{ domains: Domain[] }>("/api/domains");
+  const projects = useLoad<{ projects: Project[] }>("/api/projects");
+  const [error, setError] = useState("");
+  const managed = me.role === "admin" || (projects.data?.projects ?? []).some((project) => project.role === "admin");
+  const choices = (projects.data?.projects ?? []).filter((project) => me.role === "admin" || project.role === "admin");
+
+  async function connect(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError("");
+    const form = event.currentTarget;
+    const values = Object.fromEntries(new FormData(form).entries());
+    try {
+      await api("/api/domains", {
+        method: "POST",
+        body: JSON.stringify({ project_id: values.project, pattern: values.pattern }),
+      });
+      form.reset();
+      loaded.reload();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Request failed");
+    }
+  }
+
+  return (
+    <Page title="Domains" lede="Connect a name to a project, point DNS at this server, then give the name to a member.">
+      <ErrorText>{loaded.error || error}</ErrorText>
+      {managed ? (
+        <form className="panel row" onSubmit={connect}>
+          <select name="project" required defaultValue="">
+            <option value="" disabled>Project</option>
+            {choices.map((project) => (
+              <option key={project.id} value={project.id}>{project.name}</option>
+            ))}
+          </select>
+          <input name="pattern" placeholder="app.example.com or *.example.com" required />
+          <button className="primary" type="submit">Connect domain</button>
+        </form>
+      ) : null}
+      {(loaded.data?.domains ?? []).map((domain) => (
+        <DomainCard key={domain.pattern} domain={domain} onChange={loaded.reload} />
+      ))}
+      {loaded.data && loaded.data.domains.length === 0 ? (
+        <div className="empty">
+          <h2>No domains connected</h2>
+          <p>A domain is a hostname, or a one-label wildcard, that this instance is allowed to serve.</p>
+        </div>
+      ) : null}
+    </Page>
+  );
+}
+
+function DomainCard({ domain, onChange }: { domain: Domain; onChange: () => void }) {
+  const [error, setError] = useState("");
+  async function run(path: string, body: unknown) {
+    setError("");
+    try {
+      await api(path, { method: "POST", body: JSON.stringify(body) });
+      onChange();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Request failed");
+    }
+  }
+  return (
+    <article className="panel domain-card">
+      <div className="domain-top">
+        <div>
+          <h2>{domain.pattern}</h2>
+          <span className="pill">{domain.project}</span>
+        </div>
+        {domain.can_manage ? (
+          <button className="danger" type="button" onClick={() => run("/api/domains/remove", { domain: domain.pattern })}>
+            Disconnect
+          </button>
+        ) : null}
+      </div>
+      <ol className="steps">
+        {domain.steps.map((step) => <li key={step}>{step}</li>)}
+      </ol>
+      {domain.grants.length > 0 ? (
+        <table>
+          <thead>
+            <tr><th>Assigned</th><th>User</th><th /></tr>
+          </thead>
+          <tbody>
+            {domain.grants.map((grant) => (
+              <tr key={`${grant.pattern}-${grant.user}`}>
+                <td className="mono">{grant.pattern}</td>
+                <td>{grant.user}</td>
+                <td>
+                  {domain.can_manage ? (
+                    <button className="ghost" type="button" onClick={() => run("/api/grants/remove", { domain: grant.pattern })}>
+                      Unassign
+                    </button>
+                  ) : null}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : null}
+      {domain.can_manage ? (
+        <form
+          className="row"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const values = Object.fromEntries(new FormData(event.currentTarget).entries());
+            run("/api/domains/assign", { domain: domain.pattern, user: values.user, pattern: values.pattern });
+          }}
+        >
+          <select name="user" required defaultValue={domain.members[0] || ""}>
+            {domain.members.map((member) => <option key={member}>{member}</option>)}
+          </select>
+          <input name="pattern" defaultValue={domain.pattern} />
+          <button className="secondary" type="submit" disabled={domain.members.length === 0}>Assign</button>
+        </form>
+      ) : null}
+      <ErrorText>{error}</ErrorText>
+    </article>
+  );
+}
+
+export function Projects({ me }: { me: Me }) {
+  const loaded = useLoad<{ projects: Project[] }>("/api/projects");
+  const [error, setError] = useState("");
+  async function create(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError("");
+    const form = event.currentTarget;
+    const values = Object.fromEntries(new FormData(form).entries());
+    try {
+      await api("/api/projects", { method: "POST", body: JSON.stringify(values) });
+      form.reset();
+      loaded.reload();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Request failed");
+    }
+  }
+  return (
+    <Page title="Projects" lede="A project groups people and the domains they can use.">
+      <ErrorText>{loaded.error || error}</ErrorText>
+      {me.role === "admin" ? (
+        <form className="panel row" onSubmit={create}>
+          <input name="name" placeholder="Project name" required />
+          <button className="primary" type="submit">Create project</button>
+        </form>
+      ) : null}
+      {(loaded.data?.projects ?? []).map((project) => (
+        <ProjectCard key={project.id} project={project} admin={me.role === "admin"} onChange={loaded.reload} />
+      ))}
+    </Page>
+  );
+}
+
+function ProjectCard({ project, admin, onChange }: { project: Project; admin: boolean; onChange: () => void }) {
+  const [error, setError] = useState("");
+  const can = admin || project.role === "admin";
+  async function call(path: string, body: unknown) {
+    setError("");
+    try {
+      await api(path, { method: "POST", body: JSON.stringify(body) });
+      onChange();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Request failed");
+    }
+  }
+  return (
+    <article className="panel">
+      <h2>{project.name} <span className="pill">{project.role}</span></h2>
+      <table>
+        <tbody>
+          {project.members.map((member) => (
+            <tr key={member.name}>
+              <td>{member.name}</td>
+              <td>{member.role}</td>
+              <td>
+                {can ? (
+                  <button className="ghost" type="button" onClick={() => call(`/api/projects/${project.id}/members/remove`, { user: member.name })}>
+                    Remove
+                  </button>
+                ) : null}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {can ? (
+        <form
+          className="row"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const values = Object.fromEntries(new FormData(event.currentTarget).entries());
+            event.currentTarget.reset();
+            call(`/api/projects/${project.id}/members`, values);
+          }}
+        >
+          <input name="user" placeholder="Username" required />
+          <select name="role" defaultValue="member">
+            <option value="member">Member</option>
+            {admin ? <option value="admin">Project admin</option> : null}
+          </select>
+          <button className="secondary" type="submit">Add</button>
+        </form>
+      ) : null}
+      <ErrorText>{error}</ErrorText>
+    </article>
+  );
+}
+
+export function Authtokens() {
+  const loaded = useLoad<{ tokens: Token[] }>("/api/tokens");
+  const [issued, setIssued] = useState("");
+  const [error, setError] = useState("");
+  async function create(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError("");
+    const form = event.currentTarget;
+    const values = Object.fromEntries(new FormData(form).entries());
+    try {
+      const body = await api<{ token: string }>("/api/tokens", { method: "POST", body: JSON.stringify(values) });
+      setIssued(body.token);
+      form.reset();
+      loaded.reload();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Request failed");
+    }
+  }
+  return (
+    <Page title="Authtokens" lede="An authtoken lets the agent open tunnels. It is not your panel password, and it is shown once.">
+      <ErrorText>{loaded.error || error}</ErrorText>
+      {issued ? (
+        <div className="banner">
+          <div>
+            <strong>Copy this authtoken</strong>
+            <p>Save it in the agent config. It will not be shown again.</p>
+            <code>{issued}</code>
+          </div>
+          <Copy text={issued} />
+        </div>
+      ) : null}
+      <form className="panel row" onSubmit={create}>
+        <input name="name" placeholder="laptop" required />
+        <button className="primary" type="submit">Create authtoken</button>
+      </form>
+      <div className="panel">
+        <table>
+          <thead>
+            <tr><th>Name</th><th>Created</th><th /></tr>
+          </thead>
+          <tbody>
+            {(loaded.data?.tokens ?? []).map((token) => (
+              <tr key={token.id}>
+                <td>{token.name}</td>
+                <td className="mono">{token.created_at}</td>
+                <td>
+                  {token.revoked_at ? "Revoked" : (
+                    <button
+                      className="ghost"
+                      type="button"
+                      onClick={async () => {
+                        await api(`/api/tokens/${token.id}/revoke`, { method: "POST" });
+                        loaded.reload();
+                      }}
+                    >
+                      Revoke
+                    </button>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </Page>
+  );
+}
+
+export function Users() {
+  const loaded = useLoad<{ users: User[] }>("/api/users");
+  const [error, setError] = useState("");
+  async function create(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError("");
+    const form = event.currentTarget;
+    const values = Object.fromEntries(new FormData(form).entries());
+    try {
+      await api("/api/users", {
+        method: "POST",
+        body: JSON.stringify({
+          name: values.name,
+          email: values.email,
+          password: values.password,
+          role: values.role,
+          ephemeral: form.querySelector<HTMLInputElement>("[name=ephemeral]")?.checked ?? false,
+        }),
+      });
+      form.reset();
+      loaded.reload();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Request failed");
+    }
+  }
+  return (
+    <Page title="Users" lede="People who can sign in. An existing tunnel user can sign in after you set a password.">
+      <ErrorText>{loaded.error || error}</ErrorText>
+      <form className="panel row" onSubmit={create}>
+        <input name="name" placeholder="Username" required />
+        <input name="email" type="email" placeholder="Email (optional)" />
+        <input name="password" type="password" placeholder="Password" required minLength={8} />
+        <select name="role" defaultValue="user">
+          <option value="user">User</option>
+          <option value="admin">Administrator</option>
+        </select>
+        <label className="check"><input name="ephemeral" type="checkbox" /> Ephemeral names</label>
+        <button className="primary" type="submit">Add user</button>
+      </form>
+      <div className="panel">
+        <table>
+          <thead>
+            <tr><th>Name</th><th>Email</th><th>Role</th><th>Ephemeral</th><th /></tr>
+          </thead>
+          <tbody>
+            {(loaded.data?.users ?? []).map((user) => (
+              <UserRow key={user.name} user={user} onChange={loaded.reload} />
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </Page>
+  );
+}
+
+function UserRow({ user, onChange }: { user: User; onChange: () => void }) {
+  const [error, setError] = useState("");
+  async function call(path: string, body: unknown) {
+    setError("");
+    try {
+      await api(path, { method: "POST", body: JSON.stringify(body) });
+      onChange();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Request failed");
+    }
+  }
+  return (
+    <tr>
+      <td>{user.name}</td>
+      <td>{user.email || "—"}</td>
+      <td><span className="pill">{user.role}</span></td>
+      <td>{user.ephemeral ? "yes" : "no"}</td>
+      <td>
+        <div className="row">
+          <button className="ghost" type="button" onClick={() => call(`/api/users/${user.name}/role`, { role: user.role === "admin" ? "user" : "admin" })}>
+            {user.role === "admin" ? "Make user" : "Make administrator"}
+          </button>
+          <button className="ghost" type="button" onClick={() => call(`/api/users/${user.name}/ephemeral`, { enabled: !user.ephemeral })}>
+            {user.ephemeral ? "Disable ephemeral" : "Enable ephemeral"}
+          </button>
+          <form
+            className="row"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const password = new FormData(event.currentTarget).get("password");
+              event.currentTarget.reset();
+              call(`/api/users/${user.name}/password`, { password });
+            }}
+          >
+            <input name="password" type="password" placeholder="New password" required minLength={8} />
+            <button className="secondary" type="submit">Set password</button>
+          </form>
+        </div>
+        <ErrorText>{error}</ErrorText>
+      </td>
+    </tr>
+  );
+}
+
+export function SettingsPage() {
+  const loaded = useLoad<Settings>("/api/settings");
+  const [error, setError] = useState("");
+  const [saved, setSaved] = useState("");
+  const settings = loaded.data;
+  async function save(next: Settings) {
+    setError("");
+    setSaved("");
+    try {
+      await api("/api/settings", { method: "POST", body: JSON.stringify(next) });
+      setSaved("Saved");
+      loaded.reload();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Request failed");
+    }
+  }
+  if (!settings) {
+    return <Page title="Settings" lede="Signup and the mail server used for confirmation links."><ErrorText>{loaded.error}</ErrorText></Page>;
+  }
+  return (
+    <Page title="Settings" lede="Signup and the mail server used for confirmation links.">
+      <ErrorText>{error}</ErrorText>
+      {saved ? <p className="notice">{saved}</p> : null}
+      <form
+        className="panel"
+        key={String(settings.signup_enabled)}
+        onSubmit={(event) => {
+          event.preventDefault();
+          const enabled = event.currentTarget.querySelector<HTMLInputElement>("[name=enabled]")?.checked ?? false;
+          save({ ...settings, signup_enabled: enabled, smtp_password: "" });
+        }}
+      >
+        <h2>Signup</h2>
+        <label className="check">
+          <input name="enabled" type="checkbox" defaultChecked={settings.signup_enabled} />
+          Allow people to create their own accounts
+        </label>
+        <div className="row" style={{ marginTop: 12 }}>
+          <button className="primary" type="submit">Save</button>
+        </div>
+      </form>
+      <form
+        className="panel stack"
+        key={`${settings.smtp_host}:${settings.smtp_port}:${settings.smtp_tls}:${settings.smtp_username}:${settings.smtp_from}`}
+        onSubmit={(event) => {
+          event.preventDefault();
+          const values = Object.fromEntries(new FormData(event.currentTarget).entries());
+          save({
+            signup_enabled: settings.signup_enabled,
+            smtp_host: String(values.host || ""),
+            smtp_port: Number(values.port || 587),
+            smtp_tls: String(values.tls || "starttls"),
+            smtp_username: String(values.username || ""),
+            smtp_password: String(values.password || ""),
+            smtp_from: String(values.from || ""),
+          });
+        }}
+      >
+        <h2>Email</h2>
+        <p className="lede" style={{ color: "var(--muted)", fontSize: 13 }}>
+          When this is set, a new account with an email address gets a confirmation link. Leave the password blank to keep the saved one.
+        </p>
+        <label className="field">Host<input name="host" defaultValue={settings.smtp_host} /></label>
+        <label className="field">Port<input name="port" defaultValue={settings.smtp_port} inputMode="numeric" /></label>
+        <label className="field">
+          Security
+          <select name="tls" defaultValue={settings.smtp_tls}>
+            <option value="starttls">STARTTLS</option>
+            <option value="plain">Plain</option>
+          </select>
+        </label>
+        <label className="field">Username<input name="username" defaultValue={settings.smtp_username} /></label>
+        <label className="field">Password<input name="password" type="password" placeholder="Unchanged if blank" autoComplete="new-password" /></label>
+        <label className="field">From<input name="from" type="email" defaultValue={settings.smtp_from} /></label>
+        <button className="primary" type="submit">Save email</button>
+      </form>
+    </Page>
+  );
+}

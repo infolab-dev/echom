@@ -1342,7 +1342,7 @@ async fn the_apex_serves_setup_without_an_admin_token() {
     let ca_pem = std::fs::read(&certs.ca_pem).unwrap();
     let addr = server.local_addr.to_string();
     let page = http_get(&addr, "echom.test", &ca_pem).await;
-    assert!(page.contains("Create the administrator"), "{page}");
+    assert!(page.contains("id=\"root\""), "{page}");
     let missing = http_get(&addr, "missing.echom.test", &ca_pem).await;
     assert!(missing.contains("no tunnel"), "{missing}");
     server.shutdown().await.unwrap();

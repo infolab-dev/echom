@@ -4,6 +4,8 @@
 //! for the first one. After that, people sign in with a username or email and
 //! a password. Tunnel hostnames still splice bytes and do not read this module.
 
+use std::path::Path as FsPath;
+
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, Request, StatusCode};
@@ -12,6 +14,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
+use include_dir::{include_dir, Dir};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio_rustls::server::TlsStream;
@@ -21,7 +24,7 @@ use crate::accounts::Domain;
 use crate::serve::App;
 use crate::store::{Store, User};
 
-const INDEX: &str = include_str!("../admin/index.html");
+static WEB: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/../../web/dist");
 
 #[derive(Clone)]
 struct AdminState {
@@ -40,7 +43,6 @@ pub async fn serve(tls: TlsStream<TcpStream>, app: App) -> anyhow::Result<()> {
 
 fn router(state: AdminState) -> Router {
     Router::new()
-        .route("/", get(index))
         .route("/verify/{token}", get(verify_email))
         .route("/api/setup", get(setup_status).post(setup))
         .route("/api/register", post(register))
@@ -67,15 +69,56 @@ fn router(state: AdminState) -> Router {
         .with_state(state)
 }
 
-async fn index() -> Html<&'static str> {
-    Html(INDEX)
-}
-
 async fn fallback(request: Request<Body>) -> Response {
-    if request.uri().path().starts_with("/api/") {
+    let path = request.uri().path();
+    if path.starts_with("/api/") {
         return ApiError::not_found("not found").into_response();
     }
-    Html(INDEX).into_response()
+    serve_asset(path)
+}
+
+fn serve_asset(path: &str) -> Response {
+    let rel = path.trim_start_matches('/');
+    if !rel.is_empty() {
+        if let Some(file) = WEB.get_file(rel) {
+            return file_response(rel, file.contents());
+        }
+        if rel.starts_with("assets/") {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+    }
+    let index = WEB
+        .get_file("index.html")
+        .expect("web/dist/index.html is missing");
+    file_response("index.html", index.contents())
+}
+
+fn file_response(path: &str, body: &'static [u8]) -> Response {
+    let cache = if path.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    (
+        [
+            (header::CONTENT_TYPE, content_type(path)),
+            (header::CACHE_CONTROL, cache),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+fn content_type(path: &str) -> &'static str {
+    match FsPath::new(path).extension().and_then(|ext| ext.to_str()) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("woff") => "font/woff",
+        Some("woff2") => "font/woff2",
+        _ => "application/octet-stream",
+    }
 }
 
 async fn verify_email(
@@ -221,13 +264,18 @@ async fn sessions(
     State(state): State<AdminState>,
     headers: HeaderMap,
 ) -> Result<Json<SessionsBody>, ApiError> {
-    require_instance_admin(&caller(&state, &headers).await?)?;
-    let users = state.app.store.list_users().await.map_err(ApiError::from)?;
+    let caller = caller(&state, &headers).await?;
+    let users = if caller.role == "admin" {
+        state.app.store.list_users().await.map_err(ApiError::from)?
+    } else {
+        vec![caller.clone()]
+    };
     let now = std::time::Instant::now();
     let mut listed = state.app.router.list(now);
     listed.extend(state.app.tcp.list(now));
     let sessions = listed
         .into_iter()
+        .filter(|route| caller.role == "admin" || route.user_id == caller.id)
         .map(|route| {
             let user = users
                 .iter()
@@ -1322,7 +1370,7 @@ mod tests {
                 .to_vec(),
         )
         .unwrap();
-        assert!(html.contains("Create the administrator"));
+        assert!(html.contains("id=\"root\""));
 
         let denied = call(&app, "GET", "/api/users", "", None).await;
         assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);

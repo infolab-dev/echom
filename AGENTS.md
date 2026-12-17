@@ -21,6 +21,7 @@ echom is a self-hosted tunnel. `echom-server` terminates TLS on one port. `echom
 - `crates/echom-proto` — control frames, data preamble, Yamux and QUIC sessions
 - `crates/echom-server` — listener, store, grants, router, admin CLI
 - `crates/echom-cli` — `echom http`
+- `web/` — React panel. `npm run build` writes `web/dist`, which the server embeds
 - `docs/` — architecture and configuration
 
 ## Checks

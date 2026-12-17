@@ -24,7 +24,7 @@ The server listens on one TCP port. After the TLS handshake it looks at ALPN:
 
 HTTP/2 is not offered. A tunnel hostname is not parsed as HTTP. The server looks up the client SNI in an in-memory map, opens one multiplexed stream to that agent, writes a short preamble, waits for an ack, and then copies bytes in both directions. WebSocket and SSE are ordinary bytes on that connection, so the local server handles them itself.
 
-The base-domain apex is the panel, not a tunnel. It is the only hostname that speaks HTTP. Until an administrator exists, the page asks the visitor to create one. After sign-in the panel manages users, projects, domains, agent tokens, signup, and SMTP. A panel session is `ehs_` plus 32 random bytes and is stored as SHA-256. It cannot bind a hostname. An agent token stays `ehm_`.
+The base-domain apex is the panel, not a tunnel. It is the only hostname that speaks HTTP. The page is a React application embedded from `web/dist`; its JSON API is under `/api`. Until an administrator exists, the page asks the visitor to create one. After sign-in the panel manages users, projects, domains, agent tokens, signup, and SMTP. A panel session is `ehs_` plus 32 random bytes and is stored as SHA-256. It cannot bind a hostname. An agent token stays `ehm_`.
 
 Unknown tunnel names get `404` with the body `no tunnel`. A failed stream or ack gets `502`. A visitor address outside the endpoint's allow list gets `403` and does not open a stream. An empty allow list allows every address.
 
