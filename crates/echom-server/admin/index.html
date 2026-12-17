@@ -383,6 +383,27 @@
               await refreshUsers();
             }),
           );
+          const password = document.createElement("form");
+          const field = document.createElement("input");
+          field.type = "password";
+          field.required = true;
+          field.minLength = 8;
+          field.placeholder = "new password";
+          field.autocomplete = "new-password";
+          password.append(field, Object.assign(document.createElement("button"), { textContent: "Set password" }));
+          password.addEventListener("submit", async (event) => {
+            event.preventDefault();
+            try {
+              await api("/api/users/" + encodeURIComponent(user.name) + "/password", {
+                method: "POST",
+                body: JSON.stringify({ password: field.value }),
+              });
+              field.value = "";
+            } catch (error) {
+              showWorkError(error);
+            }
+          });
+          actions.append(password);
           return actions;
         })(),
       ])));

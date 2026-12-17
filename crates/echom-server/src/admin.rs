@@ -50,6 +50,7 @@ fn router(state: AdminState) -> Router {
         .route("/api/sessions", get(sessions))
         .route("/api/users", get(list_users).post(create_user))
         .route("/api/users/{name}/role", post(set_role))
+        .route("/api/users/{name}/password", post(set_password))
         .route("/api/users/{name}/ephemeral", post(set_ephemeral))
         .route("/api/tokens", get(list_tokens).post(create_token))
         .route("/api/tokens/{id}/revoke", post(revoke_token))
@@ -280,6 +281,22 @@ async fn create_user(
         .await
         .map_err(ApiError::from)?;
     Ok((StatusCode::CREATED, Json(user_body(user))))
+}
+
+async fn set_password(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<PasswordBody>,
+) -> Result<StatusCode, ApiError> {
+    require_instance_admin(&caller(&state, &headers).await?)?;
+    state
+        .app
+        .store
+        .set_password(&name, &body.password)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn set_role(
@@ -1094,6 +1111,11 @@ struct CreateUser {
 }
 
 #[derive(Deserialize)]
+struct PasswordBody {
+    password: String,
+}
+
+#[derive(Deserialize)]
 struct RoleBody {
     role: String,
 }
@@ -1378,6 +1400,30 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/users/bob/password",
+                ada,
+                Some(r#"{"password":"password2"}"#),
+            )
+            .await
+            .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/login",
+                "",
+                Some(r#"{"login":"bob","password":"password2"}"#),
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
         assert_eq!(
             call(&app, "GET", "/api/users", &bob, None).await.status(),
             StatusCode::FORBIDDEN

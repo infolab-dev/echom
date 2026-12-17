@@ -157,6 +157,17 @@ impl Store {
         Ok(user_row(&row[..7]))
     }
 
+    pub async fn set_password(&self, name: &str, password: &str) -> anyhow::Result<()> {
+        check_password(password)?;
+        let hash = hash_password(password)?;
+        let sql = self.sql("UPDATE users SET password_hash = $1 WHERE name = $2");
+        let updated = self.execute(&sql, &[hash.as_str(), name]).await?;
+        if updated == 0 {
+            bail!("user not found");
+        }
+        Ok(())
+    }
+
     pub async fn set_role(&self, name: &str, role: &str) -> anyhow::Result<()> {
         if role != "admin" && role != "user" {
             bail!("unknown role");
