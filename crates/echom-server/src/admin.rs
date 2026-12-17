@@ -19,8 +19,9 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio_rustls::server::TlsStream;
 
-use crate::access::parse_grant_pattern;
+use crate::access::{parse_grant_pattern, under_base};
 use crate::accounts::Domain;
+use crate::agent::{check_custom_dns, ensure_custom_certificate};
 use crate::serve::App;
 use crate::store::{Store, User};
 
@@ -62,6 +63,7 @@ fn router(state: AdminState) -> Router {
         .route("/api/domains", get(list_domains).post(add_domain))
         .route("/api/domains/assign", post(assign_domain))
         .route("/api/domains/remove", post(remove_domain))
+        .route("/api/domains/refresh", post(refresh_domain))
         .route("/api/grants", get(list_grants))
         .route("/api/grants/remove", post(remove_grant))
         .route("/api/settings", get(get_settings).post(save_settings))
@@ -703,6 +705,50 @@ async fn remove_domain(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn refresh_domain(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Json(body): Json<DomainName>,
+) -> Result<StatusCode, ApiError> {
+    let user = caller(&state, &headers).await?;
+    let pattern = parse_grant_pattern(&body.domain).map_err(ApiError::bad_request)?;
+    if pattern.starts_with("*.") {
+        return Err(ApiError::bad_request(
+            "echom does not issue a wildcard certificate",
+        ));
+    }
+    if under_base(&pattern, &state.app.base_domain) {
+        return Err(ApiError::bad_request(
+            "this name is already on the base certificate",
+        ));
+    }
+    let located = state
+        .app
+        .store
+        .domain_project(&pattern)
+        .await
+        .map_err(ApiError::from)?;
+    let Some((project_id, _)) = located else {
+        return Err(ApiError::not_found("domain not found"));
+    };
+    if !can_manage_project(&state.app.store, &user, &project_id).await? {
+        return Err(ApiError::forbidden("not allowed"));
+    }
+    if state.app.acme.is_none() {
+        return Err(ApiError::bad_request("ACME is off"));
+    }
+    if state.app.public_ips.is_empty() {
+        return Err(ApiError::bad_request("public address is not configured"));
+    }
+    if let Err(message) = check_custom_dns(&state.app, &pattern).await {
+        return Err(ApiError::bad_request(message));
+    }
+    ensure_custom_certificate(&state.app, &pattern)
+        .await
+        .map_err(|message| ApiError::bad_request(&message))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn list_grants(
     State(state): State<AdminState>,
     headers: HeaderMap,
@@ -972,6 +1018,8 @@ fn domain_guide(app: &App, pattern: &str) -> DomainGuide {
             ),
             command,
             config,
+            issue: false,
+            ready: true,
         };
     }
     let dns_name = pattern.to_string();
@@ -991,13 +1039,21 @@ fn domain_guide(app: &App, pattern: &str) -> DomainGuide {
             })
             .collect()
     };
+    let ready = app.certs.has_name(pattern);
     if app.acme.is_some() && !pattern.starts_with("*.") {
+        let note = if ready {
+            format!("The certificate for {pattern} is loaded. Press Refresh to check the A record again. The agent connects to {server}.")
+        } else {
+            format!("Add the A record, then press Refresh. echom checks that {pattern} points here and requests a certificate. The agent connects to {server}.")
+        };
         return DomainGuide {
             records,
             certificate: Vec::new(),
-            note: "The first bind asks the certificate authority for this exact name over HTTP-01. Port 80 must reach echom while that happens. The agent connects to the base domain, not to this hostname.".to_string(),
+            note,
             command,
             config,
+            issue: true,
+            ready,
         };
     }
     let dir = app.data_dir.join("custom-certs").join(pattern);
@@ -1015,6 +1071,8 @@ fn domain_guide(app: &App, pattern: &str) -> DomainGuide {
         note,
         command,
         config,
+        issue: false,
+        ready,
     }
 }
 
@@ -1268,6 +1326,8 @@ struct DomainGuide {
     note: String,
     command: String,
     config: String,
+    issue: bool,
+    ready: bool,
 }
 
 #[derive(Serialize)]
@@ -1740,10 +1800,124 @@ mod tests {
             "echom http 3000 --domain preview.example.com"
         );
         assert!(guide.config.contains("server = \"echom.test:443\""));
+        assert!(!guide.issue);
+        app.acme = Some(crate::config::AcmeConfig {
+            directory: "https://acme.example/directory".to_string(),
+            contact: "mailto:admin@example.com".to_string(),
+            http_listen: None,
+            names: Vec::new(),
+            dns: None,
+            prepare: None,
+        });
+        let issued = domain_guide(&app, "preview.example.com");
+        assert!(issued.issue);
+        assert!(!issued.ready);
+        assert!(issued.certificate.is_empty());
+        assert!(issued.note.contains("Refresh"));
         let wildcard = domain_guide(&app, "*.example.com");
         assert_eq!(wildcard.records[0].name, "*.example.com");
+        assert!(!wildcard.issue);
         let owned = domain_guide(&app, "app.echom.test");
         assert!(owned.records.is_empty());
         assert!(owned.certificate.is_empty());
+        assert!(!owned.issue);
+    }
+
+    #[tokio::test]
+    async fn refresh_checks_dns_before_requesting_a_certificate() {
+        let mut admin = state().await;
+        admin.app.public_ips = vec!["203.0.113.10".parse().unwrap()];
+        admin.app.acme = Some(crate::config::AcmeConfig {
+            directory: "https://acme.example/directory".to_string(),
+            contact: "mailto:admin@example.com".to_string(),
+            http_listen: None,
+            names: Vec::new(),
+            dns: None,
+            prepare: Some("/usr/bin/false".to_string()),
+        });
+        let app = router(admin);
+        let ada = json(
+            call(
+                &app,
+                "POST",
+                "/api/setup",
+                "",
+                Some(r#"{"name":"ada","password":"password1"}"#),
+            )
+            .await,
+        )
+        .await["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let project_id = json(
+            call(
+                &app,
+                "POST",
+                "/api/projects",
+                &ada,
+                Some(r#"{"name":"shop"}"#),
+            )
+            .await,
+        )
+        .await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/domains",
+                &ada,
+                Some(&format!(
+                    r#"{{"project_id":"{project_id}","pattern":"preview.invalid"}}"#
+                )),
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+        let refused = json(
+            call(
+                &app,
+                "POST",
+                "/api/domains/refresh",
+                &ada,
+                Some(r#"{"domain":"preview.invalid"}"#),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(refused["error"], "could not resolve hostname");
+        let wildcard = json(
+            call(
+                &app,
+                "POST",
+                "/api/domains",
+                &ada,
+                Some(&format!(
+                    r#"{{"project_id":"{project_id}","pattern":"*.example.com"}}"#
+                )),
+            )
+            .await,
+        )
+        .await;
+        assert!(wildcard.get("pattern").is_some());
+        let blocked = json(
+            call(
+                &app,
+                "POST",
+                "/api/domains/refresh",
+                &ada,
+                Some(r#"{"domain":"*.example.com"}"#),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            blocked["error"],
+            "echom does not issue a wildcard certificate"
+        );
     }
 }

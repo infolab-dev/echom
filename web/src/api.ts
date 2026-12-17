@@ -58,6 +58,8 @@ export type DomainGuide = {
   note: string;
   command: string;
   config: string;
+  issue: boolean;
+  ready: boolean;
 };
 
 export type Domain = {

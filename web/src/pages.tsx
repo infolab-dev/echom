@@ -158,7 +158,15 @@ export function Domains({ me }: { me: Me }) {
   );
 }
 
-function DomainGuideView({ guide }: { guide: DomainGuide }) {
+function DomainGuideView({
+  guide,
+  busy,
+  onRefresh,
+}: {
+  guide: DomainGuide;
+  busy: boolean;
+  onRefresh?: () => void;
+}) {
   return (
     <div className="guide">
       {guide.records.length > 0 ? (
@@ -185,6 +193,14 @@ function DomainGuideView({ guide }: { guide: DomainGuide }) {
           </table>
         </>
       ) : null}
+      {onRefresh ? (
+        <div className="guide-actions">
+          <button className="primary" type="button" disabled={busy} onClick={onRefresh}>
+            {busy ? "Checking DNS…" : "Refresh"}
+          </button>
+          <span className="pill">{guide.ready ? "Certificate ready" : "Certificate not issued"}</span>
+        </div>
+      ) : null}
       <p>{guide.note}</p>
       {guide.certificate.length > 0 ? (
         <>
@@ -210,6 +226,22 @@ function DomainGuideView({ guide }: { guide: DomainGuide }) {
 
 function DomainCard({ domain, onChange }: { domain: Domain; onChange: () => void }) {
   const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  async function refresh() {
+    setError("");
+    setBusy(true);
+    try {
+      await api("/api/domains/refresh", {
+        method: "POST",
+        body: JSON.stringify({ domain: domain.pattern }),
+      });
+      onChange();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Request failed");
+    } finally {
+      setBusy(false);
+    }
+  }
   async function run(path: string, body: unknown) {
     setError("");
     try {
@@ -232,7 +264,11 @@ function DomainCard({ domain, onChange }: { domain: Domain; onChange: () => void
           </button>
         ) : null}
       </div>
-      <DomainGuideView guide={domain.guide} />
+      <DomainGuideView
+        guide={domain.guide}
+        busy={busy}
+        onRefresh={domain.can_manage && domain.guide.issue ? refresh : undefined}
+      />
       {domain.grants.length > 0 ? (
         <table>
           <thead>

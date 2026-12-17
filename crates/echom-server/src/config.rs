@@ -59,8 +59,10 @@ impl fmt::Debug for ClusterToken {
 
 /// ACME account and the names to put on the certificate.
 ///
-/// A name that starts with `*.` is authorized with DNS-01. Any other name is
-/// authorized with HTTP-01 on `http_listen`.
+/// A name that starts with `*.` is authorized with DNS-01. Any other name in
+/// `names` is authorized with HTTP-01 on `http_listen`. An empty `names` list
+/// leaves `cert_file` alone. Exact custom hostnames are authorized with
+/// TLS-ALPN-01 when the panel asks for a certificate.
 #[derive(Clone)]
 pub struct AcmeConfig {
     pub directory: String,
@@ -68,6 +70,8 @@ pub struct AcmeConfig {
     pub http_listen: Option<SocketAddr>,
     pub names: Vec<String>,
     pub dns: Option<AcmeDns>,
+    /// Command run with the hostname before a custom certificate is requested.
+    pub prepare: Option<String>,
 }
 
 /// acme-dns registration used for DNS-01.
@@ -90,6 +94,7 @@ impl fmt::Debug for AcmeConfig {
             .field("http_listen", &self.http_listen)
             .field("names", &self.names)
             .field("dns", &self.dns.as_ref().map(|dns| dns.fulldomain.as_str()))
+            .field("prepare", &self.prepare)
             .finish()
     }
 }
@@ -130,9 +135,12 @@ struct FileAcme {
     contact: String,
     #[serde(default)]
     http_listen: Option<String>,
+    #[serde(default)]
     names: Vec<String>,
     #[serde(default)]
     dns: Option<FileAcmeDns>,
+    #[serde(default)]
+    prepare: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -300,8 +308,23 @@ fn parse_acme(file: FileAcme) -> anyhow::Result<AcmeConfig> {
     if !contact.starts_with("mailto:") || !contact.contains('@') {
         bail!("acme.contact must be a mailto: address");
     }
+    let prepare = file.prepare.and_then(|text| {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    });
     if file.names.is_empty() {
-        bail!("acme.names must list at least one hostname");
+        return Ok(AcmeConfig {
+            directory,
+            contact,
+            http_listen: None,
+            names: Vec::new(),
+            dns: None,
+            prepare,
+        });
     }
     let mut names = Vec::with_capacity(file.names.len());
     let mut needs_http = false;
@@ -356,6 +379,7 @@ fn parse_acme(file: FileAcme) -> anyhow::Result<AcmeConfig> {
         http_listen,
         names,
         dns,
+        prepare,
     })
 }
 

@@ -1,8 +1,9 @@
 //! Obtain a certificate from an ACME directory.
 //!
 //! DNS-01 is used for names that start with `*.`. HTTP-01 is used for every
-//! other name, on a separate plain HTTP listener. The TLS splice never reads
-//! these requests.
+//! other name on the base certificate, on a separate plain HTTP listener.
+//! An exact custom hostname uses TLS-ALPN-01 on the public TLS port. The
+//! visitor splice does not read either challenge.
 
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -282,6 +283,13 @@ pub async fn ensure(config: &Config) -> anyhow::Result<()> {
         info!("acme certificate is still valid");
         return Ok(());
     }
+    if acme.names.is_empty() {
+        if !config.cert_file.is_file() {
+            bail!("acme.names is required when cert_file is missing");
+        }
+        info!("acme.names is empty; leaving the certificate on disk");
+        return Ok(());
+    }
     info!(directory = %acme.directory, names = ?acme.names, "requesting an acme certificate");
     let http = Arc::new(Http01::default());
     let _guard = match acme.http_listen {
@@ -311,37 +319,6 @@ pub async fn ensure(config: &Config) -> anyhow::Result<()> {
                 &http,
                 &config.cert_file,
                 &config.key_file,
-            )
-            .await
-        }
-    }
-}
-
-/// Issue one exact hostname into its own files, without replacing the base certificate.
-pub(crate) async fn issue_exact(
-    acme: &AcmeConfig,
-    hostname: &str,
-    account_path: &Path,
-    cert_file: &Path,
-    key_file: &Path,
-) -> anyhow::Result<()> {
-    let names = vec![hostname.to_string()];
-    let http = Arc::new(Http01::default());
-    let _guard = match acme.http_listen {
-        Some(addr) => Some(http.serve(addr).await?),
-        None => None,
-    };
-    match &acme.dns {
-        Some(dns) => issue(acme, &names, account_path, dns, &http, cert_file, key_file).await,
-        None => {
-            issue(
-                acme,
-                &names,
-                account_path,
-                &NoDns,
-                &http,
-                cert_file,
-                key_file,
             )
             .await
         }
@@ -402,7 +379,86 @@ async fn issue(
         }
     }
 
-    let retries = retry_policy(&acme.directory);
+    save_certificate(&mut order, &acme.directory, cert_file, key_file).await
+}
+
+/// Issue one exact hostname with TLS-ALPN-01 on the server's public TLS port.
+pub(crate) async fn issue_tls_alpn(
+    acme: &AcmeConfig,
+    hostname: &str,
+    account_path: &Path,
+    cert_file: &Path,
+    key_file: &Path,
+    tls: &impl AcmeTls,
+) -> anyhow::Result<()> {
+    let mut order = open_account(&acme.directory, &acme.contact, account_path)
+        .await?
+        .new_order(&NewOrder::new(&[Identifier::Dns(hostname.to_string())]))
+        .await
+        .context("acme order was rejected")?;
+
+    let _presented = {
+        let mut authorizations = order.authorizations();
+        let mut presented = None;
+        while let Some(authorization) = authorizations.next().await {
+            let mut authorization = authorization.context("acme authorization failed")?;
+            if authorization.status == AuthorizationStatus::Valid {
+                continue;
+            }
+            let name = authorization.identifier().to_string();
+            let mut challenge = authorization
+                .challenge(ChallengeType::TlsAlpn01)
+                .with_context(|| format!("no TLS-ALPN-01 challenge for {name}"))?;
+            let digest = challenge.key_authorization().digest();
+            tls.present(&name, digest.as_ref())
+                .with_context(|| format!("could not present TLS-ALPN-01 for {name}"))?;
+            presented = Some(Presented {
+                tls,
+                host: name.clone(),
+            });
+            challenge
+                .set_ready()
+                .await
+                .with_context(|| format!("TLS-ALPN-01 for {name} was rejected"))?;
+        }
+        presented
+    };
+    save_certificate(&mut order, &acme.directory, cert_file, key_file).await
+}
+
+pub(crate) trait AcmeTls: Send + Sync {
+    fn present(&self, hostname: &str, digest: &[u8]) -> anyhow::Result<()>;
+    fn clear(&self, hostname: &str);
+}
+
+impl AcmeTls for crate::tls::CertSet {
+    fn present(&self, hostname: &str, digest: &[u8]) -> anyhow::Result<()> {
+        self.present_acme_challenge(hostname, digest)
+    }
+
+    fn clear(&self, hostname: &str) {
+        self.clear_acme_challenge(hostname);
+    }
+}
+
+struct Presented<'a, T: AcmeTls> {
+    tls: &'a T,
+    host: String,
+}
+
+impl<T: AcmeTls> Drop for Presented<'_, T> {
+    fn drop(&mut self) {
+        self.tls.clear(&self.host);
+    }
+}
+
+async fn save_certificate(
+    order: &mut instant_acme::Order,
+    directory: &str,
+    cert_file: &Path,
+    key_file: &Path,
+) -> anyhow::Result<()> {
+    let retries = retry_policy(directory);
     let status = order
         .poll_ready(&retries)
         .await

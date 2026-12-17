@@ -304,7 +304,7 @@ fn random_label() -> String {
         .collect()
 }
 
-async fn check_custom_dns(app: &App, hostname: &str) -> Result<(), &'static str> {
+pub(crate) async fn check_custom_dns(app: &App, hostname: &str) -> Result<(), &'static str> {
     if app.public_ips.is_empty() {
         return Ok(());
     }
@@ -329,20 +329,22 @@ async fn lookup_ips(hostname: &str) -> anyhow::Result<Vec<std::net::IpAddr>> {
     Ok(ips)
 }
 
-async fn ensure_custom_certificate(app: &App, hostname: &str) -> Result<(), String> {
+pub(crate) async fn ensure_custom_certificate(app: &App, hostname: &str) -> Result<(), String> {
     let Some(acme) = &app.acme else {
         return Ok(());
     };
-    if acme.http_listen.is_none() {
-        return Err("acme.http_listen is required for a custom hostname".to_string());
+    let _guard = app.issuing.lock().await;
+    if let Some(command) = &acme.prepare {
+        publish_name(command, hostname).await?;
     }
     let dir = app.data_dir.join("custom-certs").join(hostname);
     let cert = dir.join("cert.pem");
     let key = dir.join("key.pem");
-    let _guard = app.issuing.lock().await;
     if !crate::acme::certificate_is_current(&cert, &key) {
         let account = app.data_dir.join("acme").join("account.json");
-        if let Err(err) = crate::acme::issue_exact(acme, hostname, &account, &cert, &key).await {
+        if let Err(err) =
+            crate::acme::issue_tls_alpn(acme, hostname, &account, &cert, &key, &app.certs).await
+        {
             warn!(%err, %hostname, "custom certificate failed");
             return Err("could not issue a certificate for this hostname".to_string());
         }
@@ -351,6 +353,35 @@ async fn ensure_custom_certificate(app: &App, hostname: &str) -> Result<(), Stri
         warn!(%err, %hostname, "custom certificate could not be loaded");
         "could not load the certificate".to_string()
     })
+}
+
+async fn publish_name(command: &str, hostname: &str) -> Result<(), String> {
+    let mut child = tokio::process::Command::new(command)
+        .arg(hostname)
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|err| {
+            warn!(%err, "acme prepare command failed to start");
+            "could not publish this hostname".to_string()
+        })?;
+    match timeout(Duration::from_secs(30), child.wait()).await {
+        Ok(Ok(status)) if status.success() => Ok(()),
+        Ok(Ok(status)) => {
+            warn!(code = status.code(), "acme prepare command failed");
+            Err("could not publish this hostname".to_string())
+        }
+        Ok(Err(err)) => {
+            warn!(%err, "acme prepare command failed");
+            Err("could not publish this hostname".to_string())
+        }
+        Err(_) => {
+            warn!("acme prepare command timed out");
+            Err("could not publish this hostname".to_string())
+        }
+    }
 }
 
 pub fn public_url(hostname: &str, port: u16) -> String {
@@ -463,5 +494,19 @@ fn err(request_id: &str, message: &str) -> ServerMsg {
     ServerMsg::BindErr {
         request_id: request_id.to_string(),
         message: message.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn prepare_command_must_exit_zero() {
+        super::publish_name("/usr/bin/true", "preview.example.com")
+            .await
+            .unwrap();
+        let err = super::publish_name("/usr/bin/false", "preview.example.com")
+            .await
+            .unwrap_err();
+        assert_eq!(err, "could not publish this hostname");
     }
 }

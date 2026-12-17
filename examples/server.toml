@@ -14,12 +14,16 @@ key_file = "certs/key.pem"
 # admin_token = "ignored"
 
 # Uncomment to obtain cert_file from an ACME directory on startup.
-# Names that start with *. use DNS-01. Other names use HTTP-01.
+# Names that start with *. use DNS-01. Other names in the list use HTTP-01.
+# Omit names when cert_file is already valid. Exact custom hostnames then use
+# TLS-ALPN-01 after Refresh in the panel. prepare is run with the hostname
+# first, so a proxy can start routing that name to this port.
 # [acme]
 # directory = "https://acme-staging-v02.api.letsencrypt.org/directory"
 # contact = "mailto:admin@example.com"
 # http_listen = "0.0.0.0:80"
 # names = ["echom.test", "*.echom.test"]
+# prepare = "/usr/local/bin/echom-prepare"
 #
 # [acme.dns]
 # api = "http://127.0.0.1:8088"

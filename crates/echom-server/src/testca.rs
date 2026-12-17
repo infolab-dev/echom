@@ -16,12 +16,19 @@ use rcgen::{
     KeyPair, KeyUsagePurpose,
 };
 use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_FIXED};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
+use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
+use x509_parser::certificate::X509Certificate;
+use x509_parser::extensions::GeneralName;
+use x509_parser::prelude::FromDer;
 
 use super::{read_http, write_http, MemoryDns};
 
@@ -40,10 +47,18 @@ impl Drop for StagingCa {
 
 impl StagingCa {
     pub(crate) async fn start(dns: Arc<MemoryDns>, http: SocketAddr) -> anyhow::Result<Self> {
+        Self::start_with_tls(dns, http, None).await
+    }
+
+    pub(crate) async fn start_with_tls(
+        dns: Arc<MemoryDns>,
+        http: SocketAddr,
+        tls: Option<SocketAddr>,
+    ) -> anyhow::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let base = format!("http://{addr}");
-        let state = Arc::new(Ca::new(base.clone(), dns, http)?);
+        let state = Arc::new(Ca::new(base.clone(), dns, http, tls)?);
         let shutdown = CancellationToken::new();
         let token = shutdown.clone();
         let task = tokio::spawn(async move {
@@ -74,6 +89,7 @@ struct Ca {
     base: String,
     dns: Arc<MemoryDns>,
     http: SocketAddr,
+    tls: Option<SocketAddr>,
     ca_key: KeyPair,
     ca_pem: String,
     ca_cert: rcgen::Certificate,
@@ -118,7 +134,12 @@ struct Challenge {
 }
 
 impl Ca {
-    fn new(base: String, dns: Arc<MemoryDns>, http: SocketAddr) -> anyhow::Result<Self> {
+    fn new(
+        base: String,
+        dns: Arc<MemoryDns>,
+        http: SocketAddr,
+        tls: Option<SocketAddr>,
+    ) -> anyhow::Result<Self> {
         let ca_key = KeyPair::generate()?;
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -135,6 +156,7 @@ impl Ca {
             base,
             dns,
             http,
+            tls,
             ca_key,
             ca_pem,
             ca_cert,
@@ -356,7 +378,7 @@ fn new_order(ca: &Ca, verified: &Verified) -> Result<Reply, Fail> {
         let types: &[&str] = if wildcard {
             &["dns-01"]
         } else {
-            &["http-01", "dns-01"]
+            &["http-01", "dns-01", "tls-alpn-01"]
         };
         for typ in types {
             let chal_id = next_id(&mut inner);
@@ -470,6 +492,14 @@ async fn answer_challenge(ca: &Ca, id: &str, verified: &Verified) -> Result<Repl
             .lookup(&record)
             .iter()
             .any(|value| value == &expected)
+    } else if prepared.typ == "tls-alpn-01" {
+        match ca.tls {
+            Some(addr) => fetch_tls_alpn(addr, &prepared.host)
+                .await
+                .map(|der| tls_alpn_matches(&der, &prepared.host, &key_auth))
+                .unwrap_or(false),
+            None => false,
+        }
     } else {
         fetch_http(&ca.http, &prepared.host, &prepared.token)
             .await
@@ -844,6 +874,89 @@ async fn fetch_http(addr: &SocketAddr, host: &str, token: &str) -> anyhow::Resul
     Ok(body.to_string())
 }
 
+async fn fetch_tls_alpn(addr: SocketAddr, host: &str) -> anyhow::Result<CertificateDer<'static>> {
+    #[derive(Debug)]
+    struct AcceptAny;
+    impl ServerCertVerifier for AcceptAny {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> Result<ServerCertVerified, TlsError> {
+            Ok(ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, TlsError> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, TlsError> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            super::ring_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+    let provider = super::ring_provider();
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("TLS provider does not support the default protocol versions")?
+        .dangerous()
+        .with_custom_certificate_verifier(std::sync::Arc::new(AcceptAny))
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"acme-tls/1".to_vec()];
+    let tcp = TcpStream::connect(addr).await?;
+    let name = ServerName::try_from(host.to_string())
+        .map_err(|_| anyhow!("invalid TLS name for {host}"))?;
+    let tls = TlsConnector::from(std::sync::Arc::new(config))
+        .connect(name, tcp)
+        .await?;
+    let alpn = tls.get_ref().1.alpn_protocol();
+    if alpn != Some(b"acme-tls/1".as_slice()) {
+        anyhow::bail!("server did not select acme-tls/1");
+    }
+    tls.get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certs| certs.first().cloned())
+        .context("tls-alpn handshake had no certificate")
+}
+
+fn tls_alpn_matches(der: &[u8], host: &str, key_auth: &str) -> bool {
+    let Ok((_, cert)) = X509Certificate::from_der(der) else {
+        return false;
+    };
+    let Ok(Some(san)) = cert.subject_alternative_name() else {
+        return false;
+    };
+    let host_ok = san.value.general_names.iter().any(|name| match name {
+        GeneralName::DNSName(dns) => *dns == host,
+        _ => false,
+    });
+    if !host_ok {
+        return false;
+    }
+    let digest = ring::digest::digest(&ring::digest::SHA256, key_auth.as_bytes());
+    let mut expected = vec![0x04, 0x20];
+    expected.extend_from_slice(digest.as_ref());
+    cert.extensions().iter().any(|ext| {
+        ext.oid.to_id_string() == "1.3.6.1.5.5.7.1.31" && ext.value == expected.as_slice()
+    })
+}
+
 #[tokio::test]
 async fn staging_ca_issues_a_wildcard_by_dns01_and_an_exact_name_by_http01() {
     use std::sync::Arc;
@@ -872,6 +985,7 @@ async fn staging_ca_issues_a_wildcard_by_dns01_and_an_exact_name_by_http01() {
             "app.example.com".to_string(),
         ],
         dns: None,
+        prepare: None,
     };
     issue(
         &acme,
@@ -909,4 +1023,65 @@ async fn staging_ca_issues_a_wildcard_by_dns01_and_an_exact_name_by_http01() {
     let hits = http.hits();
     assert!(hits.iter().any(|(host, _)| host == "echom.test"));
     assert!(hits.iter().any(|(host, _)| host == "app.example.com"));
+}
+
+#[tokio::test]
+async fn staging_ca_issues_an_exact_name_by_tls_alpn() {
+    use std::sync::Arc;
+
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    use super::issue_tls_alpn;
+    use crate::config::AcmeConfig;
+    use crate::tls::CertSet;
+
+    let dir = tempfile::tempdir().unwrap();
+    let issued = crate::cert::write_dev_cert("echom.test", dir.path()).unwrap();
+    let certs = CertSet::open(&issued.cert_pem, &issued.key_pem).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let acceptor = certs.acceptor().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(socket).await else {
+                    return;
+                };
+                let mut buf = [0u8; 8];
+                let _ = tls.read(&mut buf).await;
+            });
+        }
+    });
+    let dns = Arc::new(MemoryDns::default());
+    let ca = StagingCa::start_with_tls(dns, "127.0.0.1:9".parse().unwrap(), Some(addr))
+        .await
+        .unwrap();
+    let acme = AcmeConfig {
+        directory: ca.directory.clone(),
+        contact: "mailto:admin@echom.test".to_string(),
+        http_listen: None,
+        names: Vec::new(),
+        dns: None,
+        prepare: None,
+    };
+    let cert = dir.path().join("preview.cert.pem");
+    let key = dir.path().join("preview.key.pem");
+    issue_tls_alpn(
+        &acme,
+        "preview.example.com",
+        &dir.path().join("account.json"),
+        &cert,
+        &key,
+        &certs,
+    )
+    .await
+    .unwrap();
+    certs.insert("preview.example.com", &cert, &key).unwrap();
+    assert!(certs.has_name("preview.example.com"));
+    assert!(!certs.has_name("other.example.com"));
 }

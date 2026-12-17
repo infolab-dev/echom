@@ -6,7 +6,7 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::Context;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::{
@@ -18,6 +18,8 @@ use x509_parser::extensions::GeneralName;
 use x509_parser::prelude::FromDer;
 
 use echom_proto::{ALPN_AGENT, ALPN_HTTP, ALPN_PEER};
+
+const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
 
 /// Default certificate plus exact certificates for custom hostnames.
 ///
@@ -33,6 +35,8 @@ struct CertInner {
     /// DNS names on the default certificate, including a loaded `*.zone`.
     default_names: HashSet<String>,
     custom: RwLock<HashMap<String, Arc<CertifiedKey>>>,
+    /// Short-lived TLS-ALPN-01 certificates, served only when the client offers `acme-tls/1`.
+    challenges: RwLock<HashMap<String, Arc<CertifiedKey>>>,
 }
 
 impl std::fmt::Debug for CertInner {
@@ -41,6 +45,10 @@ impl std::fmt::Debug for CertInner {
             .field(
                 "custom",
                 &self.custom.read().map(|map| map.len()).unwrap_or(0),
+            )
+            .field(
+                "challenges",
+                &self.challenges.read().map(|map| map.len()).unwrap_or(0),
             )
             .finish()
     }
@@ -55,6 +63,7 @@ impl CertSet {
                 default: Arc::new(default),
                 default_names,
                 custom: RwLock::new(HashMap::new()),
+                challenges: RwLock::new(HashMap::new()),
             }),
         })
     }
@@ -112,13 +121,40 @@ impl CertSet {
         Ok(())
     }
 
+    /// Offer `digest` (SHA-256 of the key authorization) for a TLS-ALPN-01 handshake.
+    pub fn present_acme_challenge(&self, hostname: &str, digest: &[u8]) -> anyhow::Result<()> {
+        if digest.len() != 32 {
+            anyhow::bail!("acme tls-alpn digest must be 32 bytes");
+        }
+        let key = acme_challenge_key(hostname, digest)?;
+        self.inner
+            .challenges
+            .write()
+            .expect("acme challenges")
+            .insert(hostname.to_ascii_lowercase(), Arc::new(key));
+        Ok(())
+    }
+
+    pub fn clear_acme_challenge(&self, hostname: &str) {
+        self.inner
+            .challenges
+            .write()
+            .expect("acme challenges")
+            .remove(&hostname.to_ascii_lowercase());
+    }
+
     pub fn acceptor(&self) -> anyhow::Result<TlsAcceptor> {
         let mut config = ServerConfig::builder_with_provider(ring_provider())
             .with_safe_default_protocol_versions()
             .context("TLS provider does not support the default protocol versions")?
             .with_no_client_auth()
             .with_cert_resolver(self.inner.clone());
-        config.alpn_protocols = vec![ALPN_AGENT.to_vec(), ALPN_PEER.to_vec(), ALPN_HTTP.to_vec()];
+        config.alpn_protocols = vec![
+            ALPN_AGENT.to_vec(),
+            ALPN_PEER.to_vec(),
+            ALPN_HTTP.to_vec(),
+            ACME_TLS_ALPN.to_vec(),
+        ];
         Ok(TlsAcceptor::from(Arc::new(config)))
     }
 
@@ -165,6 +201,20 @@ impl ResolvesServerCert for CertInner {
             return Some(self.default.clone());
         };
         let name = name.to_ascii_lowercase();
+        if client_hello
+            .alpn()
+            .is_some_and(|mut protocols| protocols.any(|protocol| protocol == ACME_TLS_ALPN))
+        {
+            if let Some(cert) = self
+                .challenges
+                .read()
+                .expect("acme challenges")
+                .get(&name)
+                .cloned()
+            {
+                return Some(cert);
+            }
+        }
         let custom = self.custom.read().expect("certificate map");
         if let Some(cert) = custom.get(&name) {
             return Some(cert.clone());
@@ -197,6 +247,27 @@ fn dns_names(certified: &CertifiedKey) -> HashSet<String> {
             _ => None,
         })
         .collect()
+}
+
+fn acme_challenge_key(hostname: &str, digest: &[u8]) -> anyhow::Result<CertifiedKey> {
+    let pair = rcgen::KeyPair::generate().context("acme challenge key")?;
+    let mut params =
+        rcgen::CertificateParams::new(vec![hostname.to_string()]).context("acme challenge name")?;
+    params
+        .custom_extensions
+        .push(rcgen::CustomExtension::new_acme_identifier(digest));
+    let cert = params
+        .self_signed(&pair)
+        .context("acme challenge certificate")?;
+    let provider = ring_provider();
+    let private_key = provider
+        .key_provider
+        .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            pair.serialize_der(),
+        )))
+        .context("acme challenge key")?;
+    // `from_der` rejects the critical acmeValidation extension. The CA requires it.
+    Ok(CertifiedKey::new(vec![cert.der().clone()], private_key))
 }
 
 fn certified(cert_file: &Path, key_file: &Path) -> anyhow::Result<CertifiedKey> {
@@ -450,6 +521,60 @@ mod tests {
         assert_eq!(other, vec!["*.example.com".to_string()]);
     }
 
+    #[tokio::test]
+    async fn an_acme_challenge_is_served_only_for_acme_tls() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "echom test ca");
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        fs::write(&ca_path, ca.pem()).unwrap();
+        let (base_cert, base_key) = leaf(
+            &ca,
+            &ca_key,
+            &["echom.test".to_string()],
+            dir.path(),
+            "base",
+        );
+        let set = CertSet::open(&base_cert, &base_key).unwrap();
+        let digest = [7u8; 32];
+        set.present_acme_challenge("preview.example.com", &digest)
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = set.acceptor().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let mut tls = acceptor.accept(socket).await.unwrap();
+                    let mut buf = [0u8; 8];
+                    let _ = tls.read(&mut buf).await;
+                });
+            }
+        });
+
+        let ordinary = peer_sans(addr, "echom.test", &ca_path).await;
+        assert_eq!(ordinary, vec!["echom.test".to_string()]);
+        let challenge = acme_sans(addr, "preview.example.com").await;
+        assert_eq!(challenge, vec!["preview.example.com".to_string()]);
+        set.clear_acme_challenge("preview.example.com");
+        let cleared = acme_sans(addr, "preview.example.com").await;
+        assert_eq!(cleared, vec!["echom.test".to_string()]);
+    }
+
     fn leaf(
         ca: &rcgen::Certificate,
         ca_key: &KeyPair,
@@ -491,6 +616,71 @@ mod tests {
             .await
             .unwrap();
         tls.write_all(b"ping").await.unwrap();
+        let der = tls.get_ref().1.peer_certificates().unwrap()[0].clone();
+        let (_, cert) = X509Certificate::from_der(der.as_ref()).unwrap();
+        let sans = cert.subject_alternative_name().unwrap().unwrap();
+        let mut names = sans
+            .value
+            .general_names
+            .iter()
+            .filter_map(|name| match name {
+                GeneralName::DNSName(dns) => Some((*dns).to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    async fn acme_sans(addr: std::net::SocketAddr, sni: &str) -> Vec<String> {
+        #[derive(Debug)]
+        struct AcceptAny;
+        impl ServerCertVerifier for AcceptAny {
+            fn verify_server_cert(
+                &self,
+                _: &CertificateDer<'_>,
+                _: &[CertificateDer<'_>],
+                _: &ServerName<'_>,
+                _: &[u8],
+                _: UnixTime,
+            ) -> Result<ServerCertVerified, TlsError> {
+                Ok(ServerCertVerified::assertion())
+            }
+            fn verify_tls12_signature(
+                &self,
+                _: &[u8],
+                _: &CertificateDer<'_>,
+                _: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, TlsError> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+            fn verify_tls13_signature(
+                &self,
+                _: &[u8],
+                _: &CertificateDer<'_>,
+                _: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, TlsError> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                ring_provider()
+                    .signature_verification_algorithms
+                    .supported_schemes()
+            }
+        }
+        let mut client = ClientConfig::builder_with_provider(ring_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAny))
+            .with_no_client_auth();
+        client.alpn_protocols = vec![b"acme-tls/1".to_vec()];
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let name = ServerName::try_from(sni.to_string()).unwrap();
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(client))
+            .connect(name, tcp)
+            .await
+            .unwrap();
         let der = tls.get_ref().1.peer_certificates().unwrap()[0].clone();
         let (_, cert) = X509Certificate::from_der(der.as_ref()).unwrap();
         let sans = cert.subject_alternative_name().unwrap().unwrap();

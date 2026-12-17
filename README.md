@@ -57,7 +57,7 @@ With no `--domain`, the server mints one label under the base domain, for exampl
 echom http 3000 --domain app.echom.test
 ```
 
-Point DNS at the VPS before anyone else can open the URL. An `A` (or `AAAA`) record for the base domain and for `*.base` covers ephemeral names and names under that zone. A granted name on another zone needs its own record. Set `public_ips` to the addresses that record must contain. With `[acme]`, binding that hostname requests a certificate for it. Without `[acme]`, `cert_file` must already include the name. Browsers check the certificate against the hostname.
+Point DNS at the VPS before anyone else can open the URL. An `A` (or `AAAA`) record for the base domain and for `*.base` covers ephemeral names and names under that zone. A granted name on another zone needs its own record. Set `public_ips` to the addresses that record must contain. With `[acme]`, Refresh in the panel requests a certificate after the name points at one of those addresses. Without `[acme]`, `cert_file` must already include the name. Browsers check the certificate against the hostname.
 
 ## Admin commands
 
@@ -102,7 +102,7 @@ The CLI still creates users, tokens, and grants. A user created only from the CL
 
 ## Certificates
 
-`echom-server cert` writes a private CA for local experiments. To have the server request a certificate itself, add an `[acme]` table. A `*.` name is proven with DNS-01. An exact name is proven with HTTP-01 on port 80 while the certificate is issued. The staging Let's Encrypt directory is the one to try first. Details are in [Configuration](docs/configuration.md).
+`echom-server cert` writes a private CA for local experiments. To have the server request a certificate itself, add an `[acme]` table. A `*.` name on that certificate is proven with DNS-01. Any other name in `acme.names` is proven with HTTP-01 on port 80. An exact custom hostname is different: after its A record points at `public_ips`, Refresh in the panel requests a certificate with TLS-ALPN-01 on the public TLS port. The staging Let's Encrypt directory is the one to try first. Details are in [Configuration](docs/configuration.md).
 
 ## Endpoint policy
 

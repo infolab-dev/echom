@@ -68,13 +68,15 @@ password = "from-the-acme-dns-registration"
 fulldomain = "registration-id.acme.example"
 ```
 
-`directory` is the ACME directory URL. Start with the Let's Encrypt staging directory. `contact` is a `mailto:` address. `names` are the subject alternative names. A name that starts with `*.` uses DNS-01 and requires `acme.dns`. Any other name uses HTTP-01. `http_listen` defaults to `0.0.0.0:80` when an exact name is present, and the CA must be able to open that port for `/.well-known/acme-challenge/`. The listener closes after the certificate is saved.
+`directory` is the ACME directory URL. Start with the Let's Encrypt staging directory. `contact` is a `mailto:` address. `names` are the subject alternative names of `cert_file`. Omit `names` when that file is already valid and only custom hostnames should be issued. A name that starts with `*.` uses DNS-01 and requires `acme.dns`. Any other listed name uses HTTP-01. `http_listen` defaults to `0.0.0.0:80` when an exact name is present, and the CA must be able to open that port for `/.well-known/acme-challenge/`. The listener closes after the certificate is saved.
+
+`prepare` is an optional command. Before requesting a certificate for a custom hostname, echom runs it with that hostname as the only argument and waits up to 30 seconds. Use it when a proxy must learn the name before the CA connects to port 443. A non-zero exit cancels the request.
 
 `acme.dns` is an [acme-dns](https://github.com/joohoi/acme-dns) registration. Publish a CNAME from `_acme-challenge.{zone}` to `fulldomain` before the first request. The account key is written to `{data_dir}/acme/account.json` and is shown once in that file, not in the log. Keep the config file private: it contains the acme-dns password.
 
 `serve` requests a certificate when `cert_file` is missing or expires within 14 days, writes it, and then listens with that file. The next renewal happens the next time the process starts.
 
-A hostname outside `base_domain` is a custom name. The grant is checked first. When `public_ips` is set, at least one address from DNS must be in that list. When `[acme]` is set, the bind then requests an HTTP-01 certificate for that exact hostname and stores it under `{data_dir}/custom-certs/{hostname}/`. That file does not replace `cert_file`. Later connections present it for that SNI and keep the base certificate for every other name. `http_listen` must be reachable by the CA for the new name. A one-label grant `*.example.com` does not by itself request a wildcard certificate. When a certificate that contains that name is already loaded, `echom http --domain '*.example.com'` is one endpoint for every single label under the zone. Quote the pattern so the shell does not expand it. A name under the base domain cannot be bound this way.
+A hostname outside `base_domain` is a custom name. The grant is checked first. When `public_ips` is set, at least one address from DNS must be in that list. For an exact name, the panel shows the records and a Refresh button. Refresh resolves the name, and when it points at `public_ips` echom requests a TLS-ALPN-01 certificate on the public TLS port. The CA must be able to open that port for the new name. The certificate is stored under `{data_dir}/custom-certs/{hostname}/` and does not replace `cert_file`. Later connections present it for that SNI and keep the base certificate for every other name. Binding the name does the same request if the certificate is not already current. A one-label grant `*.example.com` does not by itself request a wildcard certificate. When a certificate that contains that name is already loaded, `echom http --domain '*.example.com'` is one endpoint for every single label under the zone. Quote the pattern so the shell does not expand it. A name under the base domain cannot be bound this way.
 
 ## Client
 
@@ -102,6 +104,6 @@ Visitors resolve the public hostname to the VPS, then open TLS on `listen`.
 
 - Ephemeral names and grants under the base domain need an `A` or `AAAA` record for the apex and for `*.base_domain`.
 - A grant such as `app.example.com` or `*.example.com` needs an `A` or `AAAA` record for each hostname a user will bind. `public_ips` is the list of addresses those records must contain. Leave it empty to skip the check, which is what a development server does.
-- With `[acme]`, binding `app.example.com` requests a certificate for that name. Without `[acme]`, `cert_file` must already include it.
+- With `[acme]`, Refresh on `app.example.com` requests a certificate once an A or AAAA record points at `public_ips`. Without `[acme]`, `cert_file` or a file under `custom-certs` must already include it.
 
 The server does not update DNS.

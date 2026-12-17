@@ -230,6 +230,8 @@ tr:last-child td { border-bottom: 0; }
   color: var(--faint);
 }
 .guide p { color: #3c3d4d; font-size: 14px; line-height: 1.5; }
+.guide-actions { display: flex; align-items: center; gap: 10px; margin-top: 12px; }
+button:disabled { opacity: 0.55; }
 .hint { color: var(--muted); font-size: 12px; margin: 0 0 6px; }
 .cli pre { margin: 0; font-family: var(--mono); font-size: 13px; white-space: pre-wrap; }
 .cli {
