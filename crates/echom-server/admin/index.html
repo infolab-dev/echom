@@ -6,58 +6,157 @@
   <title>echom</title>
   <style>
     :root { color-scheme: light dark; font-family: ui-sans-serif, system-ui, sans-serif; }
-    body { margin: 0 auto; max-width: 52rem; padding: 1.5rem; line-height: 1.4; }
-    h1 { font-size: 1.4rem; }
-    h2 { font-size: 1rem; margin-top: 1.6rem; }
+    body { margin: 0 auto; max-width: 56rem; padding: 1.5rem; line-height: 1.45; }
+    h1 { font-size: 1.4rem; margin-bottom: 0.2rem; }
+    h2 { font-size: 1rem; margin: 1.4rem 0 0.4rem; }
     form, .row { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin: 0.5rem 0; }
-    input, button { font: inherit; padding: 0.35rem 0.5rem; }
+    input, select, button { font: inherit; padding: 0.35rem 0.5rem; }
+    label { display: flex; gap: 0.35rem; align-items: center; }
     table { width: 100%; border-collapse: collapse; }
-    th, td { text-align: left; padding: 0.3rem 0.4rem; border-bottom: 1px solid #8884; vertical-align: top; }
-    code { font-family: ui-monospace, monospace; }
-    .error { color: #b00020; }
+    th, td { text-align: left; padding: 0.35rem 0.4rem; border-bottom: 1px solid #8884; vertical-align: top; }
+    code, .secret { font-family: ui-monospace, monospace; }
     .secret { word-break: break-all; }
-    #app[hidden], #login[hidden] { display: none; }
+    .error { color: #b00020; }
+    .muted { opacity: 0.75; }
+    nav { display: flex; gap: 0.4rem; flex-wrap: wrap; margin: 0.8rem 0; }
+    nav button[aria-current="page"] { font-weight: 700; }
+    .card { border: 1px solid #8884; padding: 0.8rem 1rem; margin: 0.6rem 0; }
+    [hidden] { display: none !important; }
   </style>
 </head>
 <body>
   <h1>echom</h1>
-  <form id="login">
-    <input id="token" type="password" autocomplete="current-password" placeholder="Admin token" required>
-    <button>Open</button>
-    <span id="login-error" class="error"></span>
-  </form>
+  <p id="lede" class="muted"></p>
+
+  <section id="setup" hidden>
+    <h2>Create the administrator</h2>
+    <p>This instance has no administrator yet. The first account manages users, projects, and signup.</p>
+    <form id="setup-form">
+      <input name="name" placeholder="username" autocomplete="username" required>
+      <input name="email" type="email" placeholder="email (optional)" autocomplete="email">
+      <input name="password" type="password" placeholder="password" autocomplete="new-password" required minlength="8">
+      <button>Create administrator</button>
+    </form>
+  </section>
+
+  <section id="auth" hidden>
+    <form id="login-form">
+      <input name="login" placeholder="username or email" autocomplete="username" required>
+      <input name="password" type="password" placeholder="password" autocomplete="current-password" required>
+      <button>Sign in</button>
+    </form>
+    <form id="register-form" hidden>
+      <input name="name" placeholder="username" autocomplete="username" required>
+      <input name="email" type="email" placeholder="email (optional)" autocomplete="email">
+      <input name="password" type="password" placeholder="password" autocomplete="new-password" required minlength="8">
+      <button>Create account</button>
+    </form>
+    <p><button type="button" id="show-register" hidden>Create an account</button></p>
+  </section>
+
+  <p id="gate-error" class="error"></p>
+
   <div id="app" hidden>
-    <p>Base domain <code id="domain"></code></p>
-    <h2>Live sessions</h2>
-    <table><thead><tr><th>Hostname</th><th>User</th><th>Local</th><th>State</th></tr></thead><tbody id="sessions"></tbody></table>
-    <h2>Users</h2>
-    <form id="add-user">
-      <input name="name" placeholder="name" required>
-      <label><input name="ephemeral" type="checkbox" checked> ephemeral</label>
-      <button>Add user</button>
-    </form>
-    <table><thead><tr><th>Name</th><th>Ephemeral</th><th></th></tr></thead><tbody id="users"></tbody></table>
-    <h2>Token</h2>
-    <form id="add-token">
-      <input name="user" placeholder="user" required>
-      <input name="name" placeholder="token name" required>
-      <button>Create</button>
-    </form>
-    <p id="issued" class="secret"></p>
-    <h2>Grants</h2>
-    <form id="add-grant">
-      <input name="user" placeholder="user" required>
-      <input name="domain" placeholder="app.example.com or *.example.com" required>
-      <button>Grant</button>
-    </form>
-    <table><thead><tr><th>Pattern</th><th>User</th><th></th></tr></thead><tbody id="grants"></tbody></table>
+    <div class="row">
+      <span id="who"></span>
+      <button type="button" id="logout">Sign out</button>
+    </div>
+    <nav>
+      <button type="button" data-view="account">Account</button>
+      <button type="button" data-view="projects">Projects</button>
+      <button type="button" data-view="domains">Domains</button>
+      <button type="button" data-view="users" hidden>Users</button>
+      <button type="button" data-view="settings" hidden>Settings</button>
+      <button type="button" data-view="sessions" hidden>Sessions</button>
+    </nav>
+
+    <section id="view-account">
+      <h2>Agent tokens</h2>
+      <p class="muted">A token is shown once. Put it in the agent config. It is not your panel password.</p>
+      <form id="add-token">
+        <input name="name" placeholder="token name" required>
+        <button>Create token</button>
+      </form>
+      <p id="issued" class="secret"></p>
+      <table><thead><tr><th>Name</th><th>Created</th><th></th></tr></thead><tbody id="tokens"></tbody></table>
+      <h2>Your names</h2>
+      <table><thead><tr><th>Pattern</th><th>Command</th></tr></thead><tbody id="my-grants"></tbody></table>
+    </section>
+
+    <section id="view-projects" hidden>
+      <h2>Projects</h2>
+      <form id="add-project" hidden>
+        <input name="name" placeholder="project name" required>
+        <button>Create project</button>
+      </form>
+      <div id="project-list"></div>
+    </section>
+
+    <section id="view-domains" hidden>
+      <h2>Domains</h2>
+      <div class="card">
+        <p>A domain is a name this instance is allowed to serve. Connect it, then give it to a user in the project.</p>
+        <ol>
+          <li>Add <code>app.example.com</code> or <code>*.example.com</code> to a project.</li>
+          <li>Point DNS at this server. Names under the base domain do not need a new record.</li>
+          <li>Assign the name to a project member.</li>
+          <li>That person runs <code>echom http 3000 --domain THE-NAME</code>.</li>
+        </ol>
+      </div>
+      <form id="add-domain" hidden>
+        <select name="project" id="domain-project"></select>
+        <input name="pattern" placeholder="app.example.com or *.example.com" required>
+        <button>Connect domain</button>
+      </form>
+      <div id="domain-list"></div>
+    </section>
+
+    <section id="view-users" hidden>
+      <h2>Users</h2>
+      <form id="add-user">
+        <input name="name" placeholder="username" required>
+        <input name="email" type="email" placeholder="email (optional)">
+        <input name="password" type="password" placeholder="password" required minlength="8">
+        <select name="role"><option value="user">user</option><option value="admin">administrator</option></select>
+        <label><input name="ephemeral" type="checkbox"> ephemeral names</label>
+        <button>Add user</button>
+      </form>
+      <table><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Ephemeral</th><th></th></tr></thead><tbody id="users"></tbody></table>
+    </section>
+
+    <section id="view-settings" hidden>
+      <h2>Signup</h2>
+      <form id="signup-form">
+        <label><input name="enabled" type="checkbox"> allow people to create their own accounts</label>
+        <button>Save</button>
+      </form>
+      <h2>Email</h2>
+      <p class="muted">When this is set, a new account with an email address gets a confirmation link. Username and password still work without it.</p>
+      <form id="smtp-form">
+        <input name="host" placeholder="smtp host">
+        <input name="port" placeholder="587" inputmode="numeric">
+        <select name="tls"><option value="starttls">STARTTLS</option><option value="plain">plain</option></select>
+        <input name="username" placeholder="smtp username">
+        <input name="password" type="password" placeholder="smtp password (blank keeps the saved one)" autocomplete="new-password">
+        <input name="from" type="email" placeholder="from address">
+        <button>Save email</button>
+      </form>
+    </section>
+
+    <section id="view-sessions" hidden>
+      <h2>Live tunnels</h2>
+      <table><thead><tr><th>Hostname</th><th>User</th><th>Local</th><th>State</th></tr></thead><tbody id="sessions"></tbody></table>
+    </section>
     <p id="work-error" class="error"></p>
   </div>
   <script>
-    const tokenKey = "echom-admin-token";
-    const login = document.querySelector("#login");
-    const app = document.querySelector("#app");
-    let token = sessionStorage.getItem(tokenKey) || "";
+    const sessionKey = "echom-session";
+    let token = sessionStorage.getItem(sessionKey) || "";
+    let me = null;
+
+    function formValues(form) {
+      return Object.fromEntries(new FormData(form).entries());
+    }
 
     async function api(path, options = {}) {
       const headers = new Headers(options.headers || {});
@@ -75,7 +174,7 @@
       for (const cell of cells) {
         const td = document.createElement("td");
         if (cell instanceof Node) td.append(cell);
-        else td.textContent = cell;
+        else td.textContent = cell == null ? "" : String(cell);
         tr.append(td);
       }
       return tr;
@@ -85,84 +184,410 @@
       const element = document.createElement("button");
       element.type = "button";
       element.textContent = label;
-      element.addEventListener("click", action);
+      element.addEventListener("click", () => action().catch(showWorkError));
       return element;
     }
 
-    async function refresh() {
-      document.querySelector("#work-error").textContent = "";
-      const [sessions, users, grants] = await Promise.all([
-        api("/api/sessions"),
-        api("/api/users"),
-        api("/api/grants"),
-      ]);
-      document.querySelector("#domain").textContent = sessions.base_domain;
-      const sessionBody = document.querySelector("#sessions");
-      sessionBody.replaceChildren(...sessions.sessions.map((item) =>
-        row([item.hostname, item.user, item.local, item.live ? "live" : "grace"])));
-      const userBody = document.querySelector("#users");
-      userBody.replaceChildren(...users.users.map((user) => row([
-        user.name,
-        user.ephemeral ? "yes" : "no",
-        button(user.ephemeral ? "Disable ephemeral" : "Allow ephemeral", async () => {
-          await api("/api/users/" + encodeURIComponent(user.name) + "/ephemeral", {
-            method: "POST",
-            body: JSON.stringify({ enabled: !user.ephemeral }),
-          });
-          await refresh();
+    function showWorkError(error) {
+      document.querySelector("#work-error").textContent = error.message || String(error);
+    }
+
+    function show(id) {
+      for (const view of document.querySelectorAll("[id^='view-']")) view.hidden = true;
+      document.querySelector(id).hidden = false;
+      for (const item of document.querySelectorAll("nav button")) {
+        item.setAttribute("aria-current", item.dataset.view === id.slice(6) ? "page" : "false");
+      }
+    }
+
+    async function enter(session) {
+      token = session;
+      sessionStorage.setItem(sessionKey, token);
+      document.querySelector("#setup").hidden = true;
+      document.querySelector("#auth").hidden = true;
+      document.querySelector("#gate-error").textContent = "";
+      document.querySelector("#app").hidden = false;
+      me = await api("/api/me");
+      const admin = me.role === "admin";
+      document.querySelector("#who").textContent = me.name + (admin ? " · administrator" : "");
+      document.querySelector("#lede").textContent = me.base_domain;
+      for (const name of ["users", "settings", "sessions"]) {
+        document.querySelector("nav button[data-view='" + name + "']").hidden = !admin;
+      }
+      document.querySelector("#add-project").hidden = !admin;
+      const managed = admin || me.projects.some((project) => project.role === "admin");
+      document.querySelector("#add-domain").hidden = !managed;
+      await refreshAccount();
+      show("#view-account");
+    }
+
+    async function refreshAccount() {
+      const [tokens, grants] = await Promise.all([api("/api/tokens"), api("/api/grants")]);
+      document.querySelector("#tokens").replaceChildren(...tokens.tokens.map((item) => row([
+        item.name,
+        item.created_at,
+        item.revoked_at ? "revoked" : button("Revoke", async () => {
+          await api("/api/tokens/" + encodeURIComponent(item.id) + "/revoke", { method: "POST" });
+          await refreshAccount();
         }),
       ])));
-      const grantBody = document.querySelector("#grants");
-      grantBody.replaceChildren(...grants.grants.map((grant) => row([
+      document.querySelector("#my-grants").replaceChildren(...grants.grants.map((grant) => row([
         grant.pattern,
-        grant.user,
-        button("Remove", async () => {
-          await api("/api/grants/remove", { method: "POST", body: JSON.stringify({ domain: grant.pattern }) });
-          await refresh();
-        }),
+        "echom http 3000 --domain " + grant.pattern,
       ])));
     }
 
-    async function openApp() {
-      await api("/api/login", { method: "POST", body: JSON.stringify({ token }) });
-      sessionStorage.setItem(tokenKey, token);
-      login.hidden = true;
-      app.hidden = false;
-      await refresh();
+    async function refreshProjects() {
+      const body = await api("/api/projects");
+      const list = document.querySelector("#project-list");
+      list.replaceChildren();
+      const projectSelect = document.querySelector("#domain-project");
+      projectSelect.replaceChildren();
+      for (const project of body.projects) {
+        const option = document.createElement("option");
+        option.value = project.id;
+        option.textContent = project.name;
+        if (me.role === "admin" || project.role === "admin") projectSelect.append(option);
+        const card = document.createElement("div");
+        card.className = "card";
+        const title = document.createElement("strong");
+        title.textContent = project.name + " · " + project.role;
+        card.append(title);
+        const members = document.createElement("table");
+        members.append(document.createElement("tbody"));
+        const memberBody = members.querySelector("tbody");
+        for (const member of project.members) {
+          memberBody.append(row([
+            member.name,
+            member.role,
+            me.role === "admin" || project.role === "admin" ? button("Remove", async () => {
+              await api("/api/projects/" + encodeURIComponent(project.id) + "/members/remove", {
+                method: "POST",
+                body: JSON.stringify({ user: member.name }),
+              });
+              await refreshProjects();
+            }) : "",
+          ]));
+        }
+        card.append(members);
+        if (me.role === "admin" || project.role === "admin") {
+          const form = document.createElement("form");
+          form.innerHTML = '<input name="user" placeholder="username" required><select name="role"><option value="member">member</option>' +
+            (me.role === "admin" ? '<option value="admin">project admin</option>' : '') +
+            '</select><button>Add</button>';
+          form.addEventListener("submit", async (event) => {
+            event.preventDefault();
+            const values = formValues(form);
+            await api("/api/projects/" + encodeURIComponent(project.id) + "/members", {
+              method: "POST",
+              body: JSON.stringify(values),
+            });
+            form.reset();
+            await refreshProjects();
+          });
+          card.append(form);
+        }
+        list.append(card);
+      }
     }
 
-    login.addEventListener("submit", async (event) => {
-      event.preventDefault();
-      token = document.querySelector("#token").value;
-      try { await openApp(); }
-      catch (error) { document.querySelector("#login-error").textContent = error.message; }
+    async function refreshDomains() {
+      const body = await api("/api/domains");
+      const list = document.querySelector("#domain-list");
+      list.replaceChildren();
+      for (const domain of body.domains) {
+        const card = document.createElement("div");
+        card.className = "card";
+        const title = document.createElement("strong");
+        title.textContent = domain.pattern + " · " + domain.project;
+        card.append(title);
+        const steps = document.createElement("ol");
+        for (const step of domain.steps) {
+          const item = document.createElement("li");
+          item.textContent = step;
+          steps.append(item);
+        }
+        card.append(steps);
+        if (domain.grants.length) {
+          const table = document.createElement("table");
+          const bodyEl = document.createElement("tbody");
+          for (const grant of domain.grants) {
+            bodyEl.append(row([
+              grant.pattern,
+              grant.user,
+              domain.can_manage ? button("Unassign", async () => {
+                await api("/api/grants/remove", { method: "POST", body: JSON.stringify({ domain: grant.pattern }) });
+                await refreshDomains();
+              }) : "",
+            ]));
+          }
+          table.append(bodyEl);
+          card.append(table);
+        }
+        if (domain.can_manage) {
+          const form = document.createElement("form");
+          const user = document.createElement("select");
+          user.name = "user";
+          for (const member of domain.members) {
+            const option = document.createElement("option");
+            option.value = member;
+            option.textContent = member;
+            user.append(option);
+          }
+          const pattern = document.createElement("input");
+          pattern.name = "pattern";
+          pattern.placeholder = domain.pattern;
+          pattern.value = domain.pattern;
+          form.append(user, pattern, Object.assign(document.createElement("button"), { textContent: "Assign" }));
+          form.addEventListener("submit", async (event) => {
+            event.preventDefault();
+            const values = formValues(form);
+            await api("/api/domains/assign", {
+              method: "POST",
+              body: JSON.stringify({ domain: domain.pattern, user: values.user, pattern: values.pattern }),
+            });
+            await refreshDomains();
+          });
+          card.append(form, button("Disconnect domain", async () => {
+            await api("/api/domains/remove", { method: "POST", body: JSON.stringify({ domain: domain.pattern }) });
+            await refreshDomains();
+          }));
+        }
+        list.append(card);
+      }
+    }
+
+    async function refreshUsers() {
+      const body = await api("/api/users");
+      document.querySelector("#users").replaceChildren(...body.users.map((user) => row([
+        user.name,
+        user.email || "",
+        user.role,
+        user.ephemeral ? "yes" : "no",
+        (() => {
+          const actions = document.createElement("span");
+          actions.append(
+            button(user.role === "admin" ? "Make user" : "Make administrator", async () => {
+              await api("/api/users/" + encodeURIComponent(user.name) + "/role", {
+                method: "POST",
+                body: JSON.stringify({ role: user.role === "admin" ? "user" : "admin" }),
+              });
+              await refreshUsers();
+            }),
+            " ",
+            button(user.ephemeral ? "Disable ephemeral" : "Enable ephemeral", async () => {
+              await api("/api/users/" + encodeURIComponent(user.name) + "/ephemeral", {
+                method: "POST",
+                body: JSON.stringify({ enabled: !user.ephemeral }),
+              });
+              await refreshUsers();
+            }),
+          );
+          return actions;
+        })(),
+      ])));
+    }
+
+    async function refreshSessions() {
+      const body = await api("/api/sessions");
+      document.querySelector("#sessions").replaceChildren(...body.sessions.map((item) =>
+        row([item.hostname, item.user, item.local, item.live ? "live" : "grace"])));
+    }
+
+    async function refreshSettings() {
+      const body = await api("/api/settings");
+      document.querySelector("#signup-form [name=enabled]").checked = body.signup_enabled;
+      const form = document.querySelector("#smtp-form");
+      form.host.value = body.smtp_host;
+      form.port.value = body.smtp_port;
+      form.tls.value = body.smtp_tls;
+      form.username.value = body.smtp_username;
+      form.from.value = body.smtp_from;
+      form.password.value = "";
+    }
+
+    document.querySelector("nav").addEventListener("click", (event) => {
+      const view = event.target.dataset && event.target.dataset.view;
+      if (!view) return;
+      show("#view-" + view);
+      const load = {
+        account: refreshAccount,
+        projects: refreshProjects,
+        domains: refreshDomains,
+        users: refreshUsers,
+        settings: refreshSettings,
+        sessions: refreshSessions,
+      }[view];
+      if (load) load().catch(showWorkError);
     });
 
-    for (const form of document.querySelectorAll("#app form")) {
-      form.addEventListener("submit", async (event) => {
-        event.preventDefault();
-        const data = Object.fromEntries(new FormData(form));
+    document.querySelector("#setup-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      document.querySelector("#gate-error").textContent = "";
+      try {
+        const values = formValues(event.target);
+        const body = await api("/api/setup", { method: "POST", body: JSON.stringify(values) });
+        await enter(body.token);
+      } catch (error) {
+        document.querySelector("#gate-error").textContent = error.message;
+      }
+    });
+
+    document.querySelector("#login-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      document.querySelector("#gate-error").textContent = "";
+      try {
+        const body = await api("/api/login", { method: "POST", body: JSON.stringify(formValues(event.target)) });
+        await enter(body.token);
+      } catch (error) {
+        document.querySelector("#gate-error").textContent = error.message;
+      }
+    });
+
+    document.querySelector("#show-register").addEventListener("click", () => {
+      document.querySelector("#register-form").hidden = false;
+    });
+
+    document.querySelector("#register-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      document.querySelector("#gate-error").textContent = "";
+      try {
+        const body = await api("/api/register", { method: "POST", body: JSON.stringify(formValues(event.target)) });
+        await enter(body.token);
+        if (body.notice) document.querySelector("#work-error").textContent = body.notice;
+      } catch (error) {
+        document.querySelector("#gate-error").textContent = error.message;
+      }
+    });
+
+    document.querySelector("#logout").addEventListener("click", async () => {
+      await api("/api/logout", { method: "POST" }).catch(() => {});
+      token = "";
+      sessionStorage.removeItem(sessionKey);
+      location.reload();
+    });
+
+    document.querySelector("#add-token").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      try {
+        const values = formValues(event.target);
+        const body = await api("/api/tokens", { method: "POST", body: JSON.stringify({ name: values.name }) });
+        document.querySelector("#issued").textContent = "Save this token now. It is not shown again: " + body.token;
+        event.target.reset();
+        await refreshAccount();
+      } catch (error) {
+        showWorkError(error);
+      }
+    });
+
+    document.querySelector("#add-project").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      try {
+        await api("/api/projects", { method: "POST", body: JSON.stringify(formValues(event.target)) });
+        event.target.reset();
+        me = await api("/api/me");
+        await refreshProjects();
+      } catch (error) {
+        showWorkError(error);
+      }
+    });
+
+    document.querySelector("#add-domain").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      try {
+        const values = formValues(event.target);
+        await api("/api/domains", {
+          method: "POST",
+          body: JSON.stringify({ project_id: values.project, pattern: values.pattern }),
+        });
+        event.target.pattern.value = "";
+        await refreshDomains();
+      } catch (error) {
+        showWorkError(error);
+      }
+    });
+
+    document.querySelector("#add-user").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      try {
+        const values = formValues(event.target);
+        await api("/api/users", {
+          method: "POST",
+          body: JSON.stringify({
+            name: values.name,
+            email: values.email,
+            password: values.password,
+            role: values.role,
+            ephemeral: event.target.ephemeral.checked,
+          }),
+        });
+        event.target.reset();
+        await refreshUsers();
+      } catch (error) {
+        showWorkError(error);
+      }
+    });
+
+    document.querySelector("#signup-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      try {
+        const current = await api("/api/settings");
+        await api("/api/settings", {
+          method: "POST",
+          body: JSON.stringify({ ...current, signup_enabled: event.target.enabled.checked, smtp_password: "" }),
+        });
+      } catch (error) {
+        showWorkError(error);
+      }
+    });
+
+    document.querySelector("#smtp-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      try {
+        const values = formValues(event.target);
+        const current = await api("/api/settings");
+        await api("/api/settings", {
+          method: "POST",
+          body: JSON.stringify({
+            signup_enabled: current.signup_enabled,
+            smtp_host: values.host,
+            smtp_port: Number(values.port || 587),
+            smtp_tls: values.tls,
+            smtp_username: values.username,
+            smtp_password: values.password,
+            smtp_from: values.from,
+          }),
+        });
+        event.target.password.value = "";
+      } catch (error) {
+        showWorkError(error);
+      }
+    });
+
+    async function boot() {
+      const status = await api("/api/setup");
+      document.querySelector("#lede").textContent = status.base_domain;
+      if (token) {
         try {
-          if (form.id === "add-user") {
-            await api("/api/users", { method: "POST", body: JSON.stringify({ name: data.name, ephemeral: data.ephemeral === "on" }) });
-          } else if (form.id === "add-token") {
-            const issued = await api("/api/users/" + encodeURIComponent(data.user) + "/tokens", {
-              method: "POST",
-              body: JSON.stringify({ name: data.name }),
-            });
-            document.querySelector("#issued").textContent = issued.token;
-          } else if (form.id === "add-grant") {
-            await api("/api/grants", { method: "POST", body: JSON.stringify({ user: data.user, domain: data.domain }) });
-          }
-          form.reset();
-          await refresh();
-        } catch (error) {
-          document.querySelector("#work-error").textContent = error.message;
+          await enter(token);
+          return;
+        } catch (_) {
+          token = "";
+          sessionStorage.removeItem(sessionKey);
         }
-      });
+      }
+      if (status.setup_required) {
+        document.querySelector("#setup").hidden = false;
+        document.querySelector("#lede").textContent = "Set up " + status.base_domain;
+        return;
+      }
+      document.querySelector("#setup").hidden = true;
+      document.querySelector("#auth").hidden = false;
+      document.querySelector("#show-register").hidden = !status.signup_enabled;
     }
 
-    if (token) openApp().catch(() => { token = ""; sessionStorage.removeItem(tokenKey); });
+    boot().catch((error) => {
+      document.querySelector("#gate-error").textContent = error.message;
+    });
   </script>
 </body>
-</html>

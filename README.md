@@ -10,7 +10,7 @@ This repository is the tunnel, both databases, the admin panel, and ACME issuanc
 - One client, `echom`, dials the server and forwards a local TCP port.
 - SQLite by default. Set `database_url` to PostgreSQL when you install the server.
 - Hostnames are granted per user: an exact name, a one-label wildcard such as `*.example.com`, or a random label under the base domain.
-- Set `admin_token` and the base-domain apex serves a panel for users, tokens, grants, and live sessions.
+- `https://{base_domain}/` is the panel. The first visitor creates the administrator. After that, people sign in and manage users, projects, domains, and agent tokens.
 - `echom http` serves a request inspector at `http://127.0.0.1:4040`. Captured requests stay on the developer machine.
 
 Public traffic is HTTP/1.1, including WebSocket and SSE. The server does not parse the request. It copies bytes after the TLS handshake, so the local server speaks HTTP/1.1 to its usual clients. The agent tries QUIC first and falls back to TLS. `--transport tcp` or `--transport quic` selects one.
@@ -94,9 +94,11 @@ echom http PORT [--host 127.0.0.1] [--domain NAME]
 
 ## Admin panel
 
-When `admin_token` is set, `https://{base_domain}/` is the panel. Other hostnames stay tunnels. The token is sent as `Authorization: Bearer`. It is not an agent token and cannot bind a hostname.
+`https://{base_domain}/` is the panel. Other hostnames stay tunnels. The server starts with no administrator. The first visitor creates that account, with a username, a password, and an optional email. Later visitors sign in with a username or a confirmed email.
 
-The same actions are available from the CLI, which does not need `admin_token`.
+An administrator can add users, turn self-registration off, and save SMTP settings so a new email address receives a confirmation link. A project administrator can connect a domain to that project and assign names inside it to members. Each person creates their own agent token on the Account page. The token starts with `ehm_` and is shown once. A panel session cannot bind a tunnel.
+
+The CLI still creates users, tokens, and grants. A user created only from the CLI has no password until one is set in the panel. `admin_token` in an older config file is ignored.
 
 ## Certificates
 

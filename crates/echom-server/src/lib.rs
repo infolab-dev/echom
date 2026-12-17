@@ -5,10 +5,12 @@
 //! PostgreSQL is selected by `database_url` at startup. Neither is consulted
 //! while a request is being copied.
 
+mod accounts;
 mod acme;
 mod admin;
 mod agent;
 mod cluster;
+mod mail;
 mod public;
 mod tcp;
 mod tls;

@@ -18,7 +18,7 @@ Examples: [`examples/server.toml`](../examples/server.toml), [`examples/client.t
 | `database_url` | no | SQLite or PostgreSQL URL. Default is `sqlite://{data_dir}/echom.db` |
 | `grace_secs` | no | How long a released hostname stays with its last user. Default 20 |
 | `public_ips` | no | Addresses a hostname outside `base_domain` must resolve to before it can be bound. Empty skips the check |
-| `admin_token` | no | When set, the base-domain apex serves the admin UI. Omit it to leave the apex as `no tunnel` |
+| `admin_token` | no | Ignored. Older configs may still set it. The panel is always the base-domain apex |
 | `acme` | no | Table that makes `serve` obtain `cert_file` from an ACME directory. See below |
 | `quic` | no | Listen for agent sessions on UDP at `listen`. Default true. `false` leaves agents on TLS |
 | `tcp_ports` | no | Inclusive range, such as `10000-10020`, for `echom tcp`. The sockets use the IP of `listen`. Omit it to refuse TCP tunnels |
@@ -48,7 +48,7 @@ peers = ["10.0.0.2:443"]
 cluster_token = "replace-with-a-long-random-secret"
 ```
 
-`admin_token` is a bearer secret for the panel at `https://{base_domain}/`. Send it as `Authorization: Bearer …`. The panel can create users, show a new agent token once, grant names, and list live sessions. Tunnel hostnames are unchanged: they still copy bytes and do not serve the panel.
+The panel is `https://{base_domain}/`. It is served whether or not `admin_token` is set. Until an administrator exists, that page asks for the first one. People then sign in with a username or a confirmed email and a password. The administrator can disable self-registration, create users, and save SMTP settings used to send confirmation links. SMTP is stored by the panel, not in this file. A project administrator connects domains and assigns them to members of that project. Tunnel hostnames still copy bytes and do not serve the panel.
 
 The certificate must cover every hostname visitors will open. `echom-server cert --domain NAME --out DIR` writes a CA and a leaf for `NAME` and `*.NAME`. That is for development. On a VPS, either put a publicly trusted certificate in `cert_file` and `key_file`, or let `[acme]` write those files.
 

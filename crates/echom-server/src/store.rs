@@ -16,8 +16,10 @@ use uuid::Uuid;
 
 use crate::access::{parse_grant_pattern, validate_user_name};
 
-const MIGRATION_SQL: &str = include_str!("../migrations/001_init.sql");
-const MIGRATION_VERSION: &str = "1";
+const MIGRATIONS: &[(&str, &str)] = &[
+    ("1", include_str!("../migrations/001_init.sql")),
+    ("2", include_str!("../migrations/002_panel.sql")),
+];
 
 #[derive(Debug, Clone)]
 pub struct User {
@@ -25,6 +27,10 @@ pub struct User {
     pub name: String,
     pub ephemeral: bool,
     pub created_at: String,
+    pub email: Option<String>,
+    /// `admin` manages the instance. `user` is everyone else.
+    pub role: String,
+    pub email_verified: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -95,10 +101,17 @@ impl Store {
     }
 
     pub async fn migrate(&self) -> anyhow::Result<()> {
-        if self.migration_applied().await? {
-            return Ok(());
+        for (version, sql) in MIGRATIONS {
+            if self.migration_applied(version).await? {
+                continue;
+            }
+            self.apply_migration(version, sql).await?;
         }
-        let statements: Vec<&str> = MIGRATION_SQL
+        Ok(())
+    }
+
+    async fn apply_migration(&self, version: &str, sql: &str) -> anyhow::Result<()> {
+        let statements: Vec<&str> = sql
             .split(';')
             .map(str::trim)
             .filter(|statement| !statement.is_empty())
@@ -114,7 +127,7 @@ impl Store {
                         .with_context(|| format!("migration failed: {statement}"))?;
                 }
                 sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)")
-                    .bind(MIGRATION_VERSION)
+                    .bind(version)
                     .bind(&now)
                     .execute(&mut *tx)
                     .await?;
@@ -129,7 +142,7 @@ impl Store {
                         .with_context(|| format!("migration failed: {statement}"))?;
                 }
                 sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2)")
-                    .bind(MIGRATION_VERSION)
+                    .bind(version)
                     .bind(&now)
                     .execute(&mut *tx)
                     .await?;
@@ -146,6 +159,9 @@ impl Store {
             name: name.to_string(),
             ephemeral,
             created_at: now_stamp(),
+            email: None,
+            role: "user".to_string(),
+            email_verified: false,
         };
         let flag = flag(ephemeral);
         let sql =
@@ -166,17 +182,11 @@ impl Store {
     }
 
     pub async fn list_users(&self) -> anyhow::Result<Vec<User>> {
-        let sql = self.sql("SELECT id, name, ephemeral, created_at FROM users ORDER BY name");
-        let rows = self.fetch_all(&sql, &[], 4).await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| User {
-                id: row[0].clone(),
-                name: row[1].clone(),
-                ephemeral: row[2] == "1",
-                created_at: row[3].clone(),
-            })
-            .collect())
+        let sql = self.sql(
+            "SELECT id, name, ephemeral, created_at, COALESCE(email, ''), role, email_verified FROM users ORDER BY name",
+        );
+        let rows = self.fetch_all(&sql, &[], 7).await?;
+        Ok(rows.into_iter().map(|row| user_from_row(&row)).collect())
     }
 
     pub async fn set_ephemeral(&self, name: &str, ephemeral: bool) -> anyhow::Result<()> {
@@ -323,7 +333,7 @@ impl Store {
         Ok(rows.into_iter().next().map(|row| row[0].clone()))
     }
 
-    async fn user_id(&self, name: &str) -> anyhow::Result<String> {
+    pub(crate) async fn user_id(&self, name: &str) -> anyhow::Result<String> {
         let sql = self.sql("SELECT id FROM users WHERE name = $1");
         let rows = self.fetch_all(&sql, &[name], 1).await?;
         rows.into_iter()
@@ -332,13 +342,13 @@ impl Store {
             .context("user not found")
     }
 
-    async fn migration_applied(&self) -> anyhow::Result<bool> {
+    async fn migration_applied(&self, version: &str) -> anyhow::Result<bool> {
         let probe = match &self.db {
             Db::Sqlite(pool) => {
                 sqlx::query_scalar::<_, String>(
                     "SELECT version FROM schema_migrations WHERE version = ?1",
                 )
-                .bind(MIGRATION_VERSION)
+                .bind(version)
                 .fetch_optional(pool)
                 .await
             }
@@ -346,7 +356,7 @@ impl Store {
                 sqlx::query_scalar::<_, String>(
                     "SELECT version FROM schema_migrations WHERE version = $1",
                 )
-                .bind(MIGRATION_VERSION)
+                .bind(version)
                 .fetch_optional(pool)
                 .await
             }
@@ -359,12 +369,12 @@ impl Store {
         }
     }
 
-    fn sql(&self, template: &str) -> String {
+    pub(crate) fn sql(&self, template: &str) -> String {
         match self.db {
             Db::Postgres(_) => template.to_string(),
             Db::Sqlite(_) => {
                 let mut sql = template.to_string();
-                for index in (1..=6).rev() {
+                for index in (1..=12).rev() {
                     sql = sql.replace(&format!("${index}"), &format!("?{index}"));
                 }
                 sql
@@ -372,7 +382,7 @@ impl Store {
         }
     }
 
-    async fn execute(&self, sql: &str, binds: &[&str]) -> anyhow::Result<u64> {
+    pub(crate) async fn execute(&self, sql: &str, binds: &[&str]) -> anyhow::Result<u64> {
         match &self.db {
             Db::Sqlite(pool) => {
                 let mut query = sqlx::query(sql);
@@ -391,7 +401,7 @@ impl Store {
         }
     }
 
-    async fn fetch_all(
+    pub(crate) async fn fetch_all(
         &self,
         sql: &str,
         binds: &[&str],
@@ -431,7 +441,7 @@ where
     Ok(out)
 }
 
-fn flag(ephemeral: bool) -> String {
+pub(crate) fn flag(ephemeral: bool) -> String {
     if ephemeral {
         "1".to_string()
     } else {
@@ -440,10 +450,14 @@ fn flag(ephemeral: bool) -> String {
 }
 
 fn issue_token() -> String {
+    random_secret("ehm_")
+}
+
+pub(crate) fn random_secret(prefix: &str) -> String {
     use rand::RngCore;
     let mut bytes = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
-    format!("ehm_{}", hex(&bytes))
+    format!("{prefix}{}", hex(&bytes))
 }
 
 pub fn token_hash(token: &str) -> String {
@@ -460,14 +474,30 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-fn now_stamp() -> String {
+pub(crate) fn now_stamp() -> String {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis().to_string())
         .unwrap_or_else(|_| "0".to_string())
 }
 
-fn map_unique(result: anyhow::Result<u64>, message: &str) -> anyhow::Result<u64> {
+fn user_from_row(row: &[String]) -> User {
+    User {
+        id: row[0].clone(),
+        name: row[1].clone(),
+        ephemeral: row[2] == "1",
+        created_at: row[3].clone(),
+        email: if row[4].is_empty() {
+            None
+        } else {
+            Some(row[4].clone())
+        },
+        role: row[5].clone(),
+        email_verified: row[6] == "1",
+    }
+}
+
+pub(crate) fn map_unique(result: anyhow::Result<u64>, message: &str) -> anyhow::Result<u64> {
     match result {
         Ok(rows) => Ok(rows),
         Err(err) if unique_violation(&err) => bail!("{message}"),
@@ -512,6 +542,19 @@ mod tests {
         let tokens = store.list_tokens("alice").await.unwrap();
         store.revoke_token(&tokens[0].id).await.unwrap();
         assert!(store.authenticate(&token).await.unwrap().is_none());
+
+        assert!(!store.has_admin().await.unwrap());
+        store
+            .create_account("ada", Some("ada@example.com"), "password1", "admin", true)
+            .await
+            .unwrap();
+        assert!(store.has_admin().await.unwrap());
+        let ada = store
+            .authenticate_password("ada", "password1")
+            .await
+            .unwrap();
+        assert_eq!(ada.role, "admin");
+        assert!(store.authenticate_password("ada", "nope").await.is_err());
 
         store.add_grant("alice", "*.Example.com").await.unwrap();
         let owner = store.grant_owner("*.example.com").await.unwrap().unwrap();

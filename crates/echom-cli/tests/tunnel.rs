@@ -1333,6 +1333,21 @@ async fn two_servers_share_a_hostname() {
     server_b.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn the_apex_serves_setup_without_an_admin_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let certs = write_dev_cert("echom.test", &dir.path().join("certs")).unwrap();
+    let db_path = dir.path().join("echom.db");
+    let server = start(server_config(&dir, &certs, &db_path)).await.unwrap();
+    let ca_pem = std::fs::read(&certs.ca_pem).unwrap();
+    let addr = server.local_addr.to_string();
+    let page = http_get(&addr, "echom.test", &ca_pem).await;
+    assert!(page.contains("Create the administrator"), "{page}");
+    let missing = http_get(&addr, "missing.echom.test", &ca_pem).await;
+    assert!(missing.contains("no tunnel"), "{missing}");
+    server.shutdown().await.unwrap();
+}
+
 fn server_config(
     dir: &tempfile::TempDir,
     certs: &echom_server::cert::IssuedCerts,

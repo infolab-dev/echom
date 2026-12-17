@@ -1,6 +1,6 @@
 # Architecture
 
-echom is one Rust process on the server and one Rust process on the developer machine. A second server can share the hostname map. The database is consulted when an agent connects or binds a name. A public request never waits on SQLite or PostgreSQL.
+echom is one Rust process on the server and one Rust process on the developer machine. A second server can share the hostname map. The database is consulted when an agent connects or binds a name, and when someone uses the panel on the base-domain apex. A tunnel request never waits on SQLite or PostgreSQL.
 
 ## Processes
 
@@ -22,9 +22,11 @@ The server listens on one TCP port. After the TLS handshake it looks at ALPN:
 - `echom/1` is an agent.
 - `http/1.1` is a visitor.
 
-HTTP/2 is not offered. The edge does not speak HTTP. It looks up the client SNI in an in-memory map, opens one multiplexed stream to that agent, writes a short preamble, waits for an ack, and then copies bytes in both directions. WebSocket and SSE are ordinary bytes on that connection, so the local server handles them itself.
+HTTP/2 is not offered. A tunnel hostname is not parsed as HTTP. The server looks up the client SNI in an in-memory map, opens one multiplexed stream to that agent, writes a short preamble, waits for an ack, and then copies bytes in both directions. WebSocket and SSE are ordinary bytes on that connection, so the local server handles them itself.
 
-Unknown names get `404` with the body `no tunnel`. A failed stream or ack gets `502`. A visitor address outside the endpoint's allow list gets `403` and does not open a stream. An empty allow list allows every address.
+The base-domain apex is the panel, not a tunnel. It is the only hostname that speaks HTTP. Until an administrator exists, the page asks the visitor to create one. After sign-in the panel manages users, projects, domains, agent tokens, signup, and SMTP. A panel session is `ehs_` plus 32 random bytes and is stored as SHA-256. It cannot bind a hostname. An agent token stays `ehm_`.
+
+Unknown tunnel names get `404` with the body `no tunnel`. A failed stream or ack gets `502`. A visitor address outside the endpoint's allow list gets `403` and does not open a stream. An empty allow list allows every address.
 
 ## Agent session
 
@@ -66,9 +68,9 @@ A name under `base_domain` is accepted once the grant allows it. A name outside 
 
 The schema is one SQL file and uses types both engines accept. Flags and timestamps are text. Placeholders are written as `$1`, `$2`, and rewritten to `?1`, `?2` for SQLite.
 
-Tables: `users`, `tokens`, `grants`, `schema_migrations`.
+Tables: `users`, `tokens`, `grants`, `sessions`, `projects`, `project_members`, `domains`, `settings`, `email_tokens`, `schema_migrations`.
 
-A token is `ehm_` plus 32 random bytes, hex encoded. The store keeps SHA-256 only. Revocation sets `revoked_at`.
+An agent token is `ehm_` plus 32 random bytes, hex encoded. The store keeps SHA-256 only. Revocation sets `revoked_at`. A panel password is an Argon2 hash. Email confirmation uses a separate `ehv_` secret. Signup and SMTP settings live in `settings`. The SMTP password is stored so the server can send mail, and the API does not return it.
 
 SQLite runs in WAL mode with foreign keys and a 5 second busy timeout. The PostgreSQL pool is small on purpose: the control plane is not the hot path. Set `ECHOM_TEST_POSTGRES` to a database URL to run the PostgreSQL store test. CI runs the SQLite test only.
 

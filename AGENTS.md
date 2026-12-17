@@ -4,15 +4,15 @@ Guidance for coding agents working in this repository. Docs, CLI help, errors, a
 
 ## What this is
 
-echom is a self-hosted tunnel. `echom-server` terminates TLS on one port. `echom http PORT` publishes a local TCP port as HTTPS. The public edge copies bytes. It does not parse HTTP and does not offer HTTP/2.
+echom is a self-hosted tunnel. `echom-server` terminates TLS on one port. `echom http PORT` publishes a local TCP port as HTTPS. Tunnel traffic is copied as bytes. It is not parsed and HTTP/2 is not offered. The base-domain apex is the admin panel.
 
 ## Invariants
 
-- A public request never waits on SQLite or PostgreSQL. The database is used when an agent connects or binds a name.
+- A tunnel request never waits on SQLite or PostgreSQL. The database is used when an agent connects or binds a name, and by the panel on the base-domain apex.
 - The server never tells the agent which address to dial. The data preamble carries only a tunnel id the agent already created.
 - Keep the Yamux driver alive after the opener is dropped. An outbound stream is announced on its first write, so open and the first write must run concurrently with accept.
 - An exact grant wins over `*.zone`. A wildcard covers one label. The base-domain apex is never a tunnel. Reserved labels can be overridden only by an exact grant.
-- Store agent tokens as SHA-256. The `ehm_` value is shown once.
+- Store agent tokens as SHA-256. The `ehm_` value is shown once. Panel sessions use `ehs_` and cannot bind a tunnel.
 - SQLite is the default. `database_url` may be `postgres://` or `postgresql://`. SQL is written with `$1` placeholders and rewritten for SQLite. Flags and timestamps stay TEXT.
 - Do not log or persist visitor request bodies.
 
@@ -35,6 +35,6 @@ cargo test --workspace
 
 ## Build order
 
-Shipped: workspace, `echom/1`, HTTP and WebSocket splice, tokens, ephemeral names, file certificates, SQLite and PostgreSQL, CLI admin, the apex admin panel (`admin_token`), ACME (DNS-01 for `*.` names, HTTP-01 for exact names), custom hostnames (an exact HTTP-01 certificate, an optional `public_ips` check, and a one-label `*.zone` grant that rejects the neighboring user), the local inspector on `127.0.0.1:4040`, QUIC agent sessions with a TLS fallback, raw TCP tunnels (`tcp_ports`), HTTP basic auth checked on the agent, a visitor IP allow list checked before a stream is opened, one endpoint for a custom `*.zone` when that wildcard certificate is already loaded, several agents of one user on the same hostname, and a second server that shares the hostname map. The latency and idle-RSS figures are in `docs/measurements.md`.
+Shipped: workspace, `echom/1`, HTTP and WebSocket splice, tokens, ephemeral names, file certificates, SQLite and PostgreSQL, CLI admin, the apex admin panel (first visitor creates the administrator; projects, domains, signup, and SMTP), ACME (DNS-01 for `*.` names, HTTP-01 for exact names), custom hostnames (an exact HTTP-01 certificate, an optional `public_ips` check, and a one-label `*.zone` grant that rejects the neighboring user), the local inspector on `127.0.0.1:4040`, QUIC agent sessions with a TLS fallback, raw TCP tunnels (`tcp_ports`), HTTP basic auth checked on the agent, a visitor IP allow list checked before a stream is opened, one endpoint for a custom `*.zone` when that wildcard certificate is already loaded, several agents of one user on the same hostname, and a second server that shares the hostname map. The latency and idle-RSS figures are in `docs/measurements.md`.
 
-The numbered build order is complete. A public request still does not wait on the database.
+The numbered build order is complete. A tunnel request still does not wait on the database. `admin_token` in an old config is ignored.

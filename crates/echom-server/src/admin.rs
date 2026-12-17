@@ -1,14 +1,12 @@
 //! Admin UI served on the base-domain apex.
 //!
-//! Tunnel hostnames still splice bytes. This module runs only when the client
-//! SNI is the apex and `admin_token` is configured.
-
-use std::sync::Arc;
+//! The apex is never a tunnel. Until an administrator exists, the page asks
+//! for the first one. After that, people sign in with a username or email and
+//! a password. Tunnel hostnames still splice bytes and do not read this module.
 
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, Request, StatusCode};
-use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -18,24 +16,20 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio_rustls::server::TlsStream;
 
+use crate::access::parse_grant_pattern;
+use crate::accounts::Domain;
 use crate::serve::App;
+use crate::store::{Store, User};
 
 const INDEX: &str = include_str!("../admin/index.html");
 
 #[derive(Clone)]
 struct AdminState {
     app: App,
-    token: Arc<str>,
 }
 
 pub async fn serve(tls: TlsStream<TcpStream>, app: App) -> anyhow::Result<()> {
-    let Some(token) = app.admin_token.clone() else {
-        return Ok(());
-    };
-    let router = router(AdminState {
-        app,
-        token: Arc::from(token),
-    });
+    let router = router(AdminState { app });
     let io = TokioIo::new(tls);
     http1::Builder::new()
         .serve_connection(io, hyper_util::service::TowerToHyperService::new(router))
@@ -45,18 +39,29 @@ pub async fn serve(tls: TlsStream<TcpStream>, app: App) -> anyhow::Result<()> {
 }
 
 fn router(state: AdminState) -> Router {
-    let guarded = Router::new()
-        .route("/api/sessions", get(sessions))
-        .route("/api/users", get(list_users).post(create_user))
-        .route("/api/users/{name}/ephemeral", post(set_ephemeral))
-        .route("/api/users/{name}/tokens", post(create_token))
-        .route("/api/grants", get(list_grants).post(add_grant))
-        .route("/api/grants/remove", post(remove_grant))
-        .layer(middleware::from_fn_with_state(state.clone(), require_admin));
     Router::new()
         .route("/", get(index))
+        .route("/verify/{token}", get(verify_email))
+        .route("/api/setup", get(setup_status).post(setup))
+        .route("/api/register", post(register))
         .route("/api/login", post(login))
-        .merge(guarded)
+        .route("/api/logout", post(logout))
+        .route("/api/me", get(me))
+        .route("/api/sessions", get(sessions))
+        .route("/api/users", get(list_users).post(create_user))
+        .route("/api/users/{name}/role", post(set_role))
+        .route("/api/users/{name}/ephemeral", post(set_ephemeral))
+        .route("/api/tokens", get(list_tokens).post(create_token))
+        .route("/api/tokens/{id}/revoke", post(revoke_token))
+        .route("/api/projects", get(list_projects).post(create_project))
+        .route("/api/projects/{id}/members", post(add_member))
+        .route("/api/projects/{id}/members/remove", post(remove_member))
+        .route("/api/domains", get(list_domains).post(add_domain))
+        .route("/api/domains/assign", post(assign_domain))
+        .route("/api/domains/remove", post(remove_domain))
+        .route("/api/grants", get(list_grants))
+        .route("/api/grants/remove", post(remove_grant))
+        .route("/api/settings", get(get_settings).post(save_settings))
         .fallback(fallback)
         .with_state(state)
 }
@@ -72,35 +77,150 @@ async fn fallback(request: Request<Body>) -> Response {
     Html(INDEX).into_response()
 }
 
-async fn require_admin(
+async fn verify_email(
     State(state): State<AdminState>,
-    headers: HeaderMap,
-    request: Request<Body>,
-    next: Next,
-) -> Result<Response, ApiError> {
-    let presented = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .unwrap_or("");
-    if !constant_time_eq(presented.as_bytes(), state.token.as_bytes()) {
-        return Err(ApiError::unauthorized());
+    Path(token): Path<String>,
+) -> Html<&'static str> {
+    match state.app.store.confirm_email(&token).await {
+        Ok(()) => Html("Email confirmed. You can sign in with it now."),
+        Err(_) => Html("This confirmation link is not valid."),
     }
-    Ok(next.run(request).await)
+}
+
+async fn setup_status(State(state): State<AdminState>) -> Result<Json<SetupStatus>, ApiError> {
+    let setup_required = !state.app.store.has_admin().await.map_err(ApiError::from)?;
+    let signup_enabled = !setup_required
+        && state
+            .app
+            .store
+            .signup_enabled()
+            .await
+            .map_err(ApiError::from)?;
+    Ok(Json(SetupStatus {
+        setup_required,
+        signup_enabled,
+        base_domain: state.app.base_domain.clone(),
+    }))
+}
+
+async fn setup(
+    State(state): State<AdminState>,
+    Json(body): Json<AccountForm>,
+) -> Result<(StatusCode, Json<AuthBody>), ApiError> {
+    if state.app.store.has_admin().await.map_err(ApiError::from)? {
+        return Err(ApiError::conflict("an administrator already exists"));
+    }
+    let user = state
+        .app
+        .store
+        .create_account(
+            &body.name,
+            body.email.as_deref(),
+            &body.password,
+            "admin",
+            true,
+        )
+        .await
+        .map_err(ApiError::from)?;
+    let notice = send_verification(&state.app, &user).await;
+    Ok((
+        StatusCode::CREATED,
+        Json(auth_body(&state, &user, notice).await?),
+    ))
+}
+
+async fn register(
+    State(state): State<AdminState>,
+    Json(body): Json<AccountForm>,
+) -> Result<(StatusCode, Json<AuthBody>), ApiError> {
+    if !state
+        .app
+        .store
+        .signup_enabled()
+        .await
+        .map_err(ApiError::from)?
+    {
+        return Err(ApiError::forbidden("registration is disabled"));
+    }
+    let user = state
+        .app
+        .store
+        .create_account(
+            &body.name,
+            body.email.as_deref(),
+            &body.password,
+            "user",
+            false,
+        )
+        .await
+        .map_err(ApiError::from)?;
+    let notice = send_verification(&state.app, &user).await;
+    Ok((
+        StatusCode::CREATED,
+        Json(auth_body(&state, &user, notice).await?),
+    ))
 }
 
 async fn login(
     State(state): State<AdminState>,
     Json(body): Json<LoginBody>,
-) -> Result<StatusCode, ApiError> {
-    if constant_time_eq(body.token.as_bytes(), state.token.as_bytes()) {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(ApiError::unauthorized())
-    }
+) -> Result<Json<AuthBody>, ApiError> {
+    let user = state
+        .app
+        .store
+        .authenticate_password(&body.login, &body.password)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(auth_body(&state, &user, None).await?))
 }
 
-async fn sessions(State(state): State<AdminState>) -> Result<Json<SessionsBody>, ApiError> {
+async fn logout(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    if let Some(token) = bearer(&headers) {
+        state
+            .app
+            .store
+            .delete_session(token)
+            .await
+            .map_err(ApiError::from)?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn me(State(state): State<AdminState>, headers: HeaderMap) -> Result<Json<MeBody>, ApiError> {
+    let user = caller(&state, &headers).await?;
+    let projects = state
+        .app
+        .store
+        .list_projects(&user.id, user.role == "admin")
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(MeBody {
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        ephemeral: user.ephemeral,
+        email_verified: user.email_verified,
+        base_domain: state.app.base_domain.clone(),
+        projects: projects
+            .into_iter()
+            .map(|project| ProjectBody {
+                id: project.id,
+                name: project.name,
+                role: project.role,
+                members: Vec::new(),
+            })
+            .collect(),
+    }))
+}
+
+async fn sessions(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+) -> Result<Json<SessionsBody>, ApiError> {
+    require_instance_admin(&caller(&state, &headers).await?)?;
     let users = state.app.store.list_users().await.map_err(ApiError::from)?;
     let now = std::time::Instant::now();
     let mut listed = state.app.router.list(now);
@@ -121,13 +241,14 @@ async fn sessions(State(state): State<AdminState>) -> Result<Json<SessionsBody>,
             }
         })
         .collect();
-    Ok(Json(SessionsBody {
-        base_domain: state.app.base_domain.clone(),
-        sessions,
-    }))
+    Ok(Json(SessionsBody { sessions }))
 }
 
-async fn list_users(State(state): State<AdminState>) -> Result<Json<UsersBody>, ApiError> {
+async fn list_users(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+) -> Result<Json<UsersBody>, ApiError> {
+    require_instance_admin(&caller(&state, &headers).await?)?;
     let users = state
         .app
         .store
@@ -135,38 +256,55 @@ async fn list_users(State(state): State<AdminState>) -> Result<Json<UsersBody>, 
         .await
         .map_err(ApiError::from)?
         .into_iter()
-        .map(|user| UserBody {
-            name: user.name,
-            ephemeral: user.ephemeral,
-        })
+        .map(user_body)
         .collect();
     Ok(Json(UsersBody { users }))
 }
 
 async fn create_user(
     State(state): State<AdminState>,
+    headers: HeaderMap,
     Json(body): Json<CreateUser>,
 ) -> Result<(StatusCode, Json<UserBody>), ApiError> {
+    require_instance_admin(&caller(&state, &headers).await?)?;
     let user = state
         .app
         .store
-        .create_user(&body.name, body.ephemeral)
+        .create_account(
+            &body.name,
+            body.email.as_deref(),
+            &body.password,
+            &body.role,
+            body.ephemeral,
+        )
         .await
         .map_err(ApiError::from)?;
-    Ok((
-        StatusCode::CREATED,
-        Json(UserBody {
-            name: user.name,
-            ephemeral: user.ephemeral,
-        }),
-    ))
+    Ok((StatusCode::CREATED, Json(user_body(user))))
+}
+
+async fn set_role(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<RoleBody>,
+) -> Result<StatusCode, ApiError> {
+    require_instance_admin(&caller(&state, &headers).await?)?;
+    state
+        .app
+        .store
+        .set_role(&name, &body.role)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn set_ephemeral(
     State(state): State<AdminState>,
+    headers: HeaderMap,
     Path(name): Path<String>,
     Json(body): Json<EphemeralBody>,
 ) -> Result<StatusCode, ApiError> {
+    require_instance_admin(&caller(&state, &headers).await?)?;
     state
         .app
         .store
@@ -176,44 +314,292 @@ async fn set_ephemeral(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn list_tokens(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+) -> Result<Json<TokensBody>, ApiError> {
+    let user = caller(&state, &headers).await?;
+    let tokens = state
+        .app
+        .store
+        .list_tokens(&user.name)
+        .await
+        .map_err(ApiError::from)?
+        .into_iter()
+        .map(|token| TokenBody {
+            id: token.id,
+            name: token.name,
+            created_at: token.created_at,
+            revoked_at: token.revoked_at,
+        })
+        .collect();
+    Ok(Json(TokensBody { tokens }))
+}
+
 async fn create_token(
     State(state): State<AdminState>,
-    Path(name): Path<String>,
+    headers: HeaderMap,
     Json(body): Json<CreateToken>,
 ) -> Result<(StatusCode, Json<IssuedToken>), ApiError> {
+    let user = caller(&state, &headers).await?;
     let token = state
         .app
         .store
-        .create_token(&name, &body.name)
+        .create_token(&user.name, &body.name)
         .await
         .map_err(ApiError::from)?;
     Ok((StatusCode::CREATED, Json(IssuedToken { token })))
 }
 
-async fn list_grants(State(state): State<AdminState>) -> Result<Json<GrantsBody>, ApiError> {
+async fn revoke_token(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let user = caller(&state, &headers).await?;
+    let owned = state
+        .app
+        .store
+        .list_tokens(&user.name)
+        .await
+        .map_err(ApiError::from)?;
+    if !owned.iter().any(|token| token.id == id) {
+        return Err(ApiError::not_found("token not found"));
+    }
+    state
+        .app
+        .store
+        .revoke_token(&id)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_projects(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+) -> Result<Json<ProjectsBody>, ApiError> {
+    let user = caller(&state, &headers).await?;
+    let admin = user.role == "admin";
+    let projects = state
+        .app
+        .store
+        .list_projects(&user.id, admin)
+        .await
+        .map_err(ApiError::from)?;
+    let mut body = Vec::new();
+    for project in projects {
+        let members = state
+            .app
+            .store
+            .list_member_names(&project.id)
+            .await
+            .map_err(ApiError::from)?
+            .into_iter()
+            .map(|(name, role)| MemberBody { name, role })
+            .collect();
+        body.push(ProjectBody {
+            id: project.id,
+            name: project.name,
+            role: project.role,
+            members,
+        });
+    }
+    Ok(Json(ProjectsBody { projects: body }))
+}
+
+async fn create_project(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Json(body): Json<NameBody>,
+) -> Result<(StatusCode, Json<ProjectBody>), ApiError> {
+    let user = caller(&state, &headers).await?;
+    require_instance_admin(&user)?;
+    let project = state
+        .app
+        .store
+        .create_project(&body.name, &user.id)
+        .await
+        .map_err(ApiError::from)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(ProjectBody {
+            id: project.id,
+            name: project.name,
+            role: project.role,
+            members: vec![MemberBody {
+                name: user.name,
+                role: "admin".to_string(),
+            }],
+        }),
+    ))
+}
+
+async fn add_member(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<MemberRequest>,
+) -> Result<StatusCode, ApiError> {
+    let user = caller(&state, &headers).await?;
+    let managing = can_manage_project(&state.app.store, &user, &id).await?;
+    if !managing {
+        return Err(ApiError::forbidden("not allowed"));
+    }
+    if body.role == "admin" && user.role != "admin" {
+        return Err(ApiError::forbidden("not allowed"));
+    }
+    let member = state
+        .app
+        .store
+        .user_by_name(&body.user)
+        .await
+        .map_err(ApiError::from)?;
+    state
+        .app
+        .store
+        .add_member(&id, &member.id, &body.role)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_member(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<UserName>,
+) -> Result<StatusCode, ApiError> {
+    let user = caller(&state, &headers).await?;
+    if !can_manage_project(&state.app.store, &user, &id).await? {
+        return Err(ApiError::forbidden("not allowed"));
+    }
+    let member = state
+        .app
+        .store
+        .user_by_name(&body.user)
+        .await
+        .map_err(ApiError::from)?;
+    state
+        .app
+        .store
+        .remove_member(&id, &member.id)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_domains(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+) -> Result<Json<DomainsBody>, ApiError> {
+    let user = caller(&state, &headers).await?;
+    let admin = user.role == "admin";
+    let domains = state
+        .app
+        .store
+        .list_domains(&user.id, admin)
+        .await
+        .map_err(ApiError::from)?;
     let grants = state
         .app
         .store
         .list_grants()
         .await
-        .map_err(ApiError::from)?
-        .into_iter()
-        .map(|grant| GrantBody {
-            pattern: grant.pattern,
-            user: grant.user_name,
-        })
-        .collect();
-    Ok(Json(GrantsBody { grants }))
+        .map_err(ApiError::from)?;
+    let mut body = Vec::new();
+    for domain in domains {
+        let can_manage = can_manage_project(&state.app.store, &user, &domain.project_id).await?;
+        let members = state
+            .app
+            .store
+            .list_member_names(&domain.project_id)
+            .await
+            .map_err(ApiError::from)?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let covered = grants
+            .iter()
+            .filter(|grant| Store::domain_covers(&domain.pattern, &grant.pattern))
+            .map(|grant| GrantBody {
+                pattern: grant.pattern.clone(),
+                user: grant.user_name.clone(),
+            })
+            .collect();
+        body.push(domain_body(
+            &state.app, &domain, covered, members, can_manage,
+        ));
+    }
+    Ok(Json(DomainsBody { domains: body }))
 }
 
-async fn add_grant(
+async fn add_domain(
     State(state): State<AdminState>,
-    Json(body): Json<GrantRequest>,
+    headers: HeaderMap,
+    Json(body): Json<AddDomain>,
+) -> Result<(StatusCode, Json<PatternBody>), ApiError> {
+    let user = caller(&state, &headers).await?;
+    if !can_manage_project(&state.app.store, &user, &body.project_id).await? {
+        return Err(ApiError::forbidden("not allowed"));
+    }
+    let pattern = state
+        .app
+        .store
+        .add_domain(&body.project_id, &body.pattern, &state.app.base_domain)
+        .await
+        .map_err(ApiError::from)?;
+    Ok((StatusCode::CREATED, Json(PatternBody { pattern })))
+}
+
+async fn assign_domain(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Json(body): Json<AssignDomain>,
 ) -> Result<(StatusCode, Json<GrantBody>), ApiError> {
+    let user = caller(&state, &headers).await?;
+    let domain = parse_grant_pattern(&body.domain).map_err(ApiError::bad_request)?;
+    let pattern = if body.pattern.trim().is_empty() {
+        domain.clone()
+    } else {
+        parse_grant_pattern(&body.pattern).map_err(ApiError::bad_request)?
+    };
+    if !Store::domain_covers(&domain, &pattern) {
+        return Err(ApiError::bad_request(
+            "that name is outside the connected domain",
+        ));
+    }
+    let located = state
+        .app
+        .store
+        .domain_project(&domain)
+        .await
+        .map_err(ApiError::from)?;
+    let Some((project_id, _)) = located else {
+        return Err(ApiError::not_found("domain not found"));
+    };
+    if !can_manage_project(&state.app.store, &user, &project_id).await? {
+        return Err(ApiError::forbidden("not allowed"));
+    }
+    let member = state
+        .app
+        .store
+        .user_by_name(&body.user)
+        .await
+        .map_err(ApiError::from)?;
+    let membership = state
+        .app
+        .store
+        .project_role(&project_id, &member.id)
+        .await
+        .map_err(ApiError::from)?;
+    if user.role != "admin" && membership.is_none() {
+        return Err(ApiError::bad_request("user is not in this project"));
+    }
     let grant = state
         .app
         .store
-        .add_grant(&body.user, &body.domain)
+        .add_grant(&member.name, &pattern)
         .await
         .map_err(ApiError::from)?;
     Ok((
@@ -225,10 +611,84 @@ async fn add_grant(
     ))
 }
 
+async fn remove_domain(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Json(body): Json<DomainName>,
+) -> Result<StatusCode, ApiError> {
+    let user = caller(&state, &headers).await?;
+    let located = state
+        .app
+        .store
+        .domain_project(&body.domain)
+        .await
+        .map_err(ApiError::from)?;
+    let Some((project_id, _)) = located else {
+        return Err(ApiError::not_found("domain not found"));
+    };
+    if !can_manage_project(&state.app.store, &user, &project_id).await? {
+        return Err(ApiError::forbidden("not allowed"));
+    }
+    state
+        .app
+        .store
+        .remove_domain(&body.domain)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_grants(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+) -> Result<Json<GrantsBody>, ApiError> {
+    let user = caller(&state, &headers).await?;
+    let mut grants = state
+        .app
+        .store
+        .list_grants()
+        .await
+        .map_err(ApiError::from)?;
+    if user.role != "admin" {
+        grants.retain(|grant| grant.user_name == user.name);
+    }
+    Ok(Json(GrantsBody {
+        grants: grants
+            .into_iter()
+            .map(|grant| GrantBody {
+                pattern: grant.pattern,
+                user: grant.user_name,
+            })
+            .collect(),
+    }))
+}
+
 async fn remove_grant(
     State(state): State<AdminState>,
-    Json(body): Json<RemoveGrant>,
+    headers: HeaderMap,
+    Json(body): Json<DomainName>,
 ) -> Result<StatusCode, ApiError> {
+    let user = caller(&state, &headers).await?;
+    if user.role != "admin" {
+        let domains = state
+            .app
+            .store
+            .list_domains(&user.id, false)
+            .await
+            .map_err(ApiError::from)?;
+        let mut allowed = false;
+        for domain in domains {
+            if Store::domain_covers(&domain.pattern, &body.domain)
+                && can_manage_project(&state.app.store, &user, &domain.project_id).await?
+            {
+                allowed = true;
+                break;
+            }
+        }
+        if !allowed {
+            return Err(ApiError::forbidden("not allowed"));
+        }
+    }
     state
         .app
         .store
@@ -238,12 +698,244 @@ async fn remove_grant(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    let mut diff = left.len() ^ right.len();
-    for (a, b) in left.iter().zip(right.iter()) {
-        diff |= (*a ^ *b) as usize;
+async fn get_settings(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+) -> Result<Json<SettingsBody>, ApiError> {
+    require_instance_admin(&caller(&state, &headers).await?)?;
+    Ok(Json(settings_body(&state).await?))
+}
+
+async fn save_settings(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Json(body): Json<SettingsBody>,
+) -> Result<StatusCode, ApiError> {
+    require_instance_admin(&caller(&state, &headers).await?)?;
+    state
+        .app
+        .store
+        .set_signup_enabled(body.signup_enabled)
+        .await
+        .map_err(ApiError::from)?;
+    let password = if body.smtp_password.is_empty() {
+        None
+    } else {
+        Some(body.smtp_password.as_str())
+    };
+    state
+        .app
+        .store
+        .save_smtp(
+            &body.smtp_host,
+            body.smtp_port,
+            &body.smtp_username,
+            password,
+            &body.smtp_from,
+            &body.smtp_tls,
+        )
+        .await
+        .map_err(ApiError::from)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn settings_body(state: &AdminState) -> Result<SettingsBody, ApiError> {
+    let smtp = state.app.store.smtp().await.map_err(ApiError::from)?;
+    let (host, port, username, from, tls) = match smtp {
+        Some(smtp) => (smtp.host, smtp.port, smtp.username, smtp.from, smtp.tls),
+        None => (
+            String::new(),
+            587,
+            String::new(),
+            String::new(),
+            "starttls".to_string(),
+        ),
+    };
+    Ok(SettingsBody {
+        signup_enabled: state
+            .app
+            .store
+            .signup_enabled()
+            .await
+            .map_err(ApiError::from)?,
+        smtp_host: host,
+        smtp_port: port,
+        smtp_username: username,
+        smtp_password: String::new(),
+        smtp_from: from,
+        smtp_tls: tls,
+    })
+}
+
+async fn auth_body(
+    state: &AdminState,
+    user: &User,
+    notice: Option<String>,
+) -> Result<AuthBody, ApiError> {
+    let token = state
+        .app
+        .store
+        .create_session(&user.id)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(AuthBody {
+        token,
+        name: user.name.clone(),
+        role: user.role.clone(),
+        notice,
+    })
+}
+
+async fn send_verification(app: &App, user: &User) -> Option<String> {
+    let email = user.email.as_deref()?;
+    let Ok(Some(smtp)) = app.store.smtp().await else {
+        return Some(
+            "Email is saved. It can be used to sign in after confirmation is configured."
+                .to_string(),
+        );
+    };
+    let Ok(token) = app.store.create_email_token(&user.id).await else {
+        return Some("Account created, but the confirmation email could not be sent.".to_string());
+    };
+    let origin = if app.public_port == 443 {
+        format!("https://{}", app.base_domain)
+    } else {
+        format!("https://{}:{}", app.base_domain, app.public_port)
+    };
+    let body = format!(
+        "Confirm your echom account by opening this link:\n\n{origin}/verify/{token}\n\nIf you did not register, ignore this message.\n"
+    );
+    match crate::mail::send(&smtp, email, "Confirm your echom account", &body).await {
+        Ok(()) => Some("Check your email to confirm the address.".to_string()),
+        Err(_) => {
+            Some("Account created, but the confirmation email could not be sent.".to_string())
+        }
     }
-    diff == 0
+}
+
+async fn caller(state: &AdminState, headers: &HeaderMap) -> Result<User, ApiError> {
+    let Some(token) = bearer(headers) else {
+        return Err(ApiError::unauthorized());
+    };
+    match state
+        .app
+        .store
+        .session_user(token)
+        .await
+        .map_err(ApiError::from)?
+    {
+        Some(user) => Ok(user),
+        None => Err(ApiError::unauthorized()),
+    }
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|token| !token.is_empty())
+}
+
+fn require_instance_admin(user: &User) -> Result<&User, ApiError> {
+    if user.role == "admin" {
+        Ok(user)
+    } else {
+        Err(ApiError::forbidden("not allowed"))
+    }
+}
+
+async fn can_manage_project(
+    store: &Store,
+    user: &User,
+    project_id: &str,
+) -> Result<bool, ApiError> {
+    if user.role == "admin" {
+        return Ok(true);
+    }
+    let role = store
+        .project_role(project_id, &user.id)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(role.as_deref() == Some("admin"))
+}
+
+fn user_body(user: User) -> UserBody {
+    UserBody {
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        ephemeral: user.ephemeral,
+        email_verified: user.email_verified,
+    }
+}
+
+fn domain_body(
+    app: &App,
+    domain: &Domain,
+    grants: Vec<GrantBody>,
+    members: Vec<String>,
+    can_manage: bool,
+) -> DomainBody {
+    DomainBody {
+        pattern: domain.pattern.clone(),
+        project: domain.project_name.clone(),
+        steps: domain_steps(app, &domain.pattern),
+        grants,
+        members,
+        can_manage,
+    }
+}
+
+fn domain_steps(app: &App, pattern: &str) -> Vec<String> {
+    let ips = if app.public_ips.is_empty() {
+        "this server's public address".to_string()
+    } else {
+        app.public_ips
+            .iter()
+            .map(|ip| ip.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let under_base = pattern.ends_with(&format!(".{}", app.base_domain));
+    let mut steps = Vec::new();
+    if under_base {
+        steps.push(format!(
+            "This name is under {}. No DNS change is required.",
+            app.base_domain
+        ));
+    } else if let Some(zone) = pattern.strip_prefix("*.") {
+        steps.push(format!(
+            "Load a certificate that already contains {pattern}. echom does not issue this wildcard."
+        ));
+        steps.push(format!(
+            "Point each one-label name under {zone} at {ips} with an A or AAAA record."
+        ));
+    } else {
+        steps.push(format!(
+            "Point {pattern} at {ips} with an A or AAAA record."
+        ));
+        if app.acme.is_some() {
+            steps.push(
+                "The first bind requests an HTTP-01 certificate. Port 80 on this server must reach echom while that happens."
+                    .to_string(),
+            );
+        } else {
+            steps.push(
+                "ACME is off. Load a certificate for this name before visitors can trust it."
+                    .to_string(),
+            );
+        }
+    }
+    let quoted = if pattern.starts_with("*.") {
+        format!("'{pattern}'")
+    } else {
+        pattern.to_string()
+    };
+    steps.push(format!(
+        "Assign the name to a user. They run: echom http 3000 --domain {quoted}"
+    ));
+    steps
 }
 
 #[derive(Debug)]
@@ -260,9 +952,30 @@ impl ApiError {
         }
     }
 
+    fn forbidden(message: &str) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            error: message.to_string(),
+        }
+    }
+
     fn not_found(message: &str) -> Self {
         Self {
             status: StatusCode::NOT_FOUND,
+            error: message.to_string(),
+        }
+    }
+
+    fn conflict(message: &str) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            error: message.to_string(),
+        }
+    }
+
+    fn bad_request(message: &str) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
             error: message.to_string(),
         }
     }
@@ -271,8 +984,16 @@ impl ApiError {
 impl From<anyhow::Error> for ApiError {
     fn from(err: anyhow::Error) -> Self {
         let message = err.to_string();
-        let status = if message.contains("not found") {
+        let status = if message.contains("invalid username")
+            || message.contains("confirm this email")
+        {
+            StatusCode::UNAUTHORIZED
+        } else if message.contains("not allowed") || message.contains("registration is disabled") {
+            StatusCode::FORBIDDEN
+        } else if message.contains("not found") || message.contains("not valid") {
             StatusCode::NOT_FOUND
+        } else if message.contains("already") {
+            StatusCode::CONFLICT
         } else {
             StatusCode::BAD_REQUEST
         };
@@ -294,14 +1015,48 @@ struct ErrorBody {
     error: String,
 }
 
+#[derive(Serialize)]
+struct SetupStatus {
+    setup_required: bool,
+    signup_enabled: bool,
+    base_domain: String,
+}
+
+#[derive(Deserialize)]
+struct AccountForm {
+    name: String,
+    #[serde(default)]
+    email: Option<String>,
+    password: String,
+}
+
 #[derive(Deserialize)]
 struct LoginBody {
+    login: String,
+    password: String,
+}
+
+#[derive(Serialize)]
+struct AuthBody {
     token: String,
+    name: String,
+    role: String,
+    notice: Option<String>,
+}
+
+#[derive(Serialize)]
+struct MeBody {
+    name: String,
+    email: Option<String>,
+    role: String,
+    ephemeral: bool,
+    email_verified: bool,
+    base_domain: String,
+    projects: Vec<ProjectBody>,
 }
 
 #[derive(Serialize)]
 struct SessionsBody {
-    base_domain: String,
     sessions: Vec<SessionBody>,
 }
 
@@ -321,18 +1076,44 @@ struct UsersBody {
 #[derive(Serialize)]
 struct UserBody {
     name: String,
+    email: Option<String>,
+    role: String,
     ephemeral: bool,
+    email_verified: bool,
 }
 
 #[derive(Deserialize)]
 struct CreateUser {
     name: String,
+    #[serde(default)]
+    email: Option<String>,
+    password: String,
+    role: String,
+    #[serde(default)]
     ephemeral: bool,
+}
+
+#[derive(Deserialize)]
+struct RoleBody {
+    role: String,
 }
 
 #[derive(Deserialize)]
 struct EphemeralBody {
     enabled: bool,
+}
+
+#[derive(Serialize)]
+struct TokensBody {
+    tokens: Vec<TokenBody>,
+}
+
+#[derive(Serialize)]
+struct TokenBody {
+    id: String,
+    name: String,
+    created_at: String,
+    revoked_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -346,25 +1127,100 @@ struct IssuedToken {
 }
 
 #[derive(Serialize)]
+struct ProjectsBody {
+    projects: Vec<ProjectBody>,
+}
+
+#[derive(Serialize)]
+struct ProjectBody {
+    id: String,
+    name: String,
+    role: String,
+    members: Vec<MemberBody>,
+}
+
+#[derive(Serialize)]
+struct MemberBody {
+    name: String,
+    role: String,
+}
+
+#[derive(Deserialize)]
+struct NameBody {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct MemberRequest {
+    user: String,
+    role: String,
+}
+
+#[derive(Deserialize)]
+struct UserName {
+    user: String,
+}
+
+#[derive(Serialize)]
+struct DomainsBody {
+    domains: Vec<DomainBody>,
+}
+
+#[derive(Serialize)]
+struct DomainBody {
+    pattern: String,
+    project: String,
+    steps: Vec<String>,
+    grants: Vec<GrantBody>,
+    members: Vec<String>,
+    can_manage: bool,
+}
+
+#[derive(Deserialize)]
+struct AddDomain {
+    project_id: String,
+    pattern: String,
+}
+
+#[derive(Deserialize)]
+struct AssignDomain {
+    domain: String,
+    user: String,
+    #[serde(default)]
+    pattern: String,
+}
+
+#[derive(Deserialize)]
+struct DomainName {
+    domain: String,
+}
+
+#[derive(Serialize)]
+struct PatternBody {
+    pattern: String,
+}
+
+#[derive(Serialize)]
 struct GrantsBody {
     grants: Vec<GrantBody>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 struct GrantBody {
     pattern: String,
     user: String,
 }
 
-#[derive(Deserialize)]
-struct GrantRequest {
-    user: String,
-    domain: String,
-}
-
-#[derive(Deserialize)]
-struct RemoveGrant {
-    domain: String,
+#[derive(Serialize, Deserialize)]
+struct SettingsBody {
+    signup_enabled: bool,
+    smtp_host: String,
+    smtp_port: u16,
+    smtp_username: String,
+    #[serde(default)]
+    smtp_password: String,
+    smtp_from: String,
+    smtp_tls: String,
 }
 
 #[cfg(test)]
@@ -372,11 +1228,11 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use http_body_util::BodyExt;
+    use serde_json::Value;
     use tower::ServiceExt;
 
     use super::*;
     use crate::router::Route;
-    use crate::store::Store;
     use echom_proto::Link;
 
     async fn state() -> AdminState {
@@ -400,64 +1256,335 @@ mod tests {
             .unwrap();
         AdminState {
             app: App::for_admin_tests(store, routes),
-            token: Arc::from("secret"),
         }
     }
 
-    async fn body_text(response: Response) -> String {
+    async fn call(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        token: &str,
+        body: Option<&str>,
+    ) -> Response {
+        let mut request = Request::builder().method(method).uri(uri);
+        if !token.is_empty() {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let request = if let Some(body) = body {
+            request
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        } else {
+            request.body(Body::empty()).unwrap()
+        };
+        app.clone().oneshot(request).await.unwrap()
+    }
+
+    async fn json(response: Response) -> Value {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        String::from_utf8(bytes.to_vec()).unwrap()
+        serde_json::from_slice(&bytes).unwrap()
     }
 
     #[tokio::test]
-    async fn admin_requires_the_token_and_manages_users() {
+    async fn the_panel_starts_without_an_administrator() {
         let app = router(state().await);
-        let denied = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/users")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let page = call(&app, "GET", "/", "", None).await;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            page.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains("Create the administrator"));
+
+        let denied = call(&app, "GET", "/api/users", "", None).await;
         assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
 
-        let created = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/users")
-                    .header(header::AUTHORIZATION, "Bearer secret")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"name":"alice","ephemeral":true}"#))
-                    .unwrap(),
+        let setup = json(
+            call(
+                &app,
+                "POST",
+                "/api/setup",
+                "",
+                Some(r#"{"name":"ada","email":"ada@example.com","password":"password1"}"#),
+            )
+            .await,
+        )
+        .await;
+        let ada = setup["token"].as_str().unwrap();
+        let again = call(
+            &app,
+            "POST",
+            "/api/setup",
+            "",
+            Some(r#"{"name":"eve","password":"password1"}"#),
+        )
+        .await;
+        assert_eq!(again.status(), StatusCode::CONFLICT);
+
+        let project = json(
+            call(
+                &app,
+                "POST",
+                "/api/projects",
+                ada,
+                Some(r#"{"name":"shop"}"#),
+            )
+            .await,
+        )
+        .await;
+        let project_id = project["id"].as_str().unwrap();
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/users",
+                ada,
+                Some(r#"{"name":"bob","password":"password1","role":"user"}"#),
             )
             .await
-            .unwrap();
-        assert_eq!(created.status(), StatusCode::CREATED);
-
-        let listed = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/sessions")
-                    .header(header::AUTHORIZATION, "Bearer secret")
-                    .body(Body::empty())
-                    .unwrap(),
+            .status(),
+            StatusCode::CREATED
+        );
+        let members = format!("/api/projects/{project_id}/members");
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &members,
+                ada,
+                Some(r#"{"user":"bob","role":"admin"}"#),
             )
             .await
-            .unwrap();
-        assert_eq!(listed.status(), StatusCode::OK);
-        assert!(body_text(listed).await.contains("app.echom.test"));
-
-        let page = app
-            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .status(),
+            StatusCode::NO_CONTENT
+        );
+        let bob = json(
+            call(
+                &app,
+                "POST",
+                "/api/login",
+                "",
+                Some(r#"{"login":"bob","password":"password1"}"#),
+            )
+            .await,
+        )
+        .await["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            call(&app, "GET", "/api/users", &bob, None).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/domains",
+                &bob,
+                Some(&format!(
+                    r#"{{"project_id":"{project_id}","pattern":"*.example.com"}}"#
+                )),
+            )
             .await
+            .status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/users",
+                ada,
+                Some(r#"{"name":"cara","password":"password1","role":"user"}"#),
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &members,
+                &bob,
+                Some(r#"{"user":"cara","role":"admin"}"#),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &members,
+                &bob,
+                Some(r#"{"user":"cara","role":"member"}"#),
+            )
+            .await
+            .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/domains/assign",
+                &bob,
+                Some(r#"{"domain":"*.example.com","user":"cara","pattern":"*.example.com"}"#),
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+        let cara = json(
+            call(
+                &app,
+                "POST",
+                "/api/login",
+                "",
+                Some(r#"{"login":"cara","password":"password1"}"#),
+            )
+            .await,
+        )
+        .await["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let grants = json(call(&app, "GET", "/api/grants", &cara, None).await).await;
+        assert_eq!(grants["grants"][0]["pattern"], "*.example.com");
+        let issued = json(
+            call(
+                &app,
+                "POST",
+                "/api/tokens",
+                &cara,
+                Some(r#"{"name":"laptop"}"#),
+            )
+            .await,
+        )
+        .await;
+        assert!(issued["token"].as_str().unwrap().starts_with("ehm_"));
+        let sessions = json(call(&app, "GET", "/api/sessions", ada, None).await).await;
+        assert_eq!(sessions["sessions"][0]["hostname"], "app.echom.test");
+
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/settings",
+                ada,
+                Some(r#"{"signup_enabled":false,"smtp_host":"","smtp_port":587,"smtp_username":"","smtp_password":"","smtp_from":"","smtp_tls":"plain"}"#),
+            )
+            .await
+            .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/register",
+                "",
+                Some(r#"{"name":"nope","password":"password1"}"#),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = std::sync::Arc::new(tokio::sync::Mutex::new(String::new()));
+        let sink_body = received.clone();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = tokio::io::BufReader::new(socket);
+            let mut line = String::new();
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            socket.write_all(b"220 localhost\r\n").await.unwrap();
+            loop {
+                line.clear();
+                if socket.read_line(&mut line).await.unwrap() == 0 {
+                    break;
+                }
+                let upper = line.to_ascii_uppercase();
+                if upper.starts_with("DATA") {
+                    socket.write_all(b"354 go\r\n").await.unwrap();
+                    let mut message = String::new();
+                    loop {
+                        line.clear();
+                        socket.read_line(&mut line).await.unwrap();
+                        if line.trim() == "." {
+                            break;
+                        }
+                        message.push_str(&line);
+                    }
+                    *sink_body.lock().await = message;
+                    socket.write_all(b"250 queued\r\n").await.unwrap();
+                } else if upper.starts_with("QUIT") {
+                    socket.write_all(b"221 bye\r\n").await.unwrap();
+                    break;
+                } else {
+                    socket.write_all(b"250 ok\r\n").await.unwrap();
+                }
+            }
+        });
+        let settings = format!(
+            r#"{{"signup_enabled":true,"smtp_host":"127.0.0.1","smtp_port":{port},"smtp_username":"","smtp_password":"","smtp_from":"panel@example.com","smtp_tls":"plain"}}"#
+        );
+        assert_eq!(
+            call(&app, "POST", "/api/settings", ada, Some(&settings))
+                .await
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        let registered = call(
+            &app,
+            "POST",
+            "/api/register",
+            "",
+            Some(r#"{"name":"dora","email":"dora@example.com","password":"password1"}"#),
+        )
+        .await;
+        assert_eq!(registered.status(), StatusCode::CREATED);
+        let mail = received.lock().await.clone();
+        let link = mail
+            .split_whitespace()
+            .find(|part| part.contains("/verify/"))
             .unwrap();
-        assert_eq!(page.status(), StatusCode::OK);
-        assert!(body_text(page).await.contains("Admin token"));
+        let token = link.rsplit('/').next().unwrap().trim();
+        let confirmed = call(&app, "GET", &format!("/verify/{token}"), "", None).await;
+        assert_eq!(confirmed.status(), StatusCode::OK);
+        assert!(String::from_utf8(
+            confirmed
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec()
+        )
+        .unwrap()
+        .contains("Email confirmed"));
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/login",
+                "",
+                Some(r#"{"login":"dora@example.com","password":"password1"}"#),
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
     }
 }

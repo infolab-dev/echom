@@ -9,8 +9,9 @@ key_file = "certs/key.pem"
 # database_url = "postgres://echom:echom@127.0.0.1/echom"
 # database_url = "postgresql://echom:echom@127.0.0.1/echom"
 
-# Uncomment to serve the admin UI at https://{base_domain}/.
-# admin_token = "replace-with-a-long-random-secret"
+# https://{base_domain}/ is the panel. The first visitor creates the administrator.
+# admin_token is ignored if an older file still sets it.
+# admin_token = "ignored"
 
 # Uncomment to obtain cert_file from an ACME directory on startup.
 # Names that start with *. use DNS-01. Other names use HTTP-01.

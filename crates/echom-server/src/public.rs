@@ -19,7 +19,9 @@ pub async fn handle(mut tls: TlsStream<TcpStream>, app: App) -> anyhow::Result<(
         .server_name()
         .unwrap_or("")
         .to_ascii_lowercase();
-    if app.admin_token.is_some() && sni == app.base_domain {
+    // The apex is the panel. It is never a tunnel, and it does not consult
+    // the database until someone signs in or an agent binds a different name.
+    if sni == app.base_domain {
         return crate::admin::serve(tls, app).await;
     }
     let Some(route) = app.router.lookup(&sni, std::time::Instant::now()) else {
