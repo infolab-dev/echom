@@ -36,7 +36,7 @@ The first message is `hello` with protocol version 1 and the token. The server a
 
 `bind` asks for a hostname, or for a random one when the hostname is omitted. The agent chooses the tunnel id and remembers which local host and port that id means. The server never sends a dial address. On success the server answers `bind_ok` with the public URL.
 
-Each visitor causes the server to open a new stream on that agent session, whether the session is QUIC or Yamux. The preamble is version, kind, and the tunnel id. The agent acks and then copies bytes to the local port it stored for that id. Dropping the session removes its routes. The same user can bind the name again during the grace window. Another user cannot until that window ends. The default grace is 20 seconds.
+Each visitor causes the server to open a new stream on one agent session, whether the session is QUIC or Yamux. The preamble is version, kind, and the tunnel id. The agent acks and then copies bytes to the local port it stored for that id. Several agents of the same user may bind one hostname. Each connection takes the next live agent, in the order they bound. Binding the same tunnel again replaces that agent instead of adding a second copy. When one agent disconnects, the others keep the name. The grace period starts when the last agent of that user is gone. Another user cannot take the name until that window ends. The default grace is 20 seconds. A raw TCP port stays a single listener.
 
 Visitors to an HTTPS endpoint still arrive on TCP. The public splice does not parse HTTP and does not switch to QUIC. A localhost comparison of the two agent transports is in [measurements](measurements.md).
 

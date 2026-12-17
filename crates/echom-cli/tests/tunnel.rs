@@ -1082,6 +1082,101 @@ async fn a_wildcard_endpoint_requires_the_certificate_and_skips_the_base_domain(
     server.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn two_agents_of_one_user_share_a_hostname() {
+    let dir = tempfile::tempdir().unwrap();
+    let certs = write_dev_cert("echom.test", &dir.path().join("certs")).unwrap();
+    let db_path = dir.path().join("echom.db");
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        base_domain: "echom.test".to_string(),
+        data_dir: dir.path().join("data"),
+        database_url: sqlite_url(&db_path),
+        cert_file: certs.cert_pem,
+        key_file: certs.key_pem,
+        grace: Duration::from_secs(20),
+        public_ips: Vec::new(),
+        admin_token: None,
+        acme: None,
+        quic: false,
+        tcp_ports: None,
+    };
+    let store = Store::open(&config.database_url).await.unwrap();
+    store.migrate().await.unwrap();
+    store.create_user("alice", true).await.unwrap();
+    store.create_user("bob", true).await.unwrap();
+    let alice = store.create_token("alice", "laptop").await.unwrap();
+    let bob = store.create_token("bob", "other").await.unwrap();
+    drop(store);
+    let server = start(config).await.unwrap();
+    let alpha = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let alpha_addr = alpha.local_addr().unwrap();
+    let beta = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let beta_addr = beta.local_addr().unwrap();
+    tokio::spawn(reply(alpha, "alpha-ok"));
+    tokio::spawn(reply(beta, "beta-ok"));
+    let ca_pem = std::fs::read(&certs.ca_pem).unwrap();
+    let server_addr = server.local_addr.to_string();
+    let first = open_tunnel(endpoint(
+        &server_addr,
+        &alice,
+        alpha_addr,
+        Some("app.echom.test".to_string()),
+        &ca_pem,
+    ))
+    .await
+    .unwrap();
+    let second = open_tunnel(endpoint(
+        &server_addr,
+        &alice,
+        beta_addr,
+        Some("app.echom.test".to_string()),
+        &ca_pem,
+    ))
+    .await
+    .unwrap();
+    let mut bodies = Vec::new();
+    for _ in 0..4 {
+        bodies.push(http_get(&server_addr, "app.echom.test", &ca_pem).await);
+    }
+    assert!(
+        bodies.iter().any(|body| body.contains("alpha-ok")),
+        "{bodies:?}"
+    );
+    assert!(
+        bodies.iter().any(|body| body.contains("beta-ok")),
+        "{bodies:?}"
+    );
+
+    let stolen = open_tunnel(endpoint(
+        &server_addr,
+        &bob,
+        alpha_addr,
+        Some("app.echom.test".to_string()),
+        &ca_pem,
+    ))
+    .await;
+    assert_refused(stolen, "in use");
+
+    drop(first);
+    let mut only_beta = 0;
+    for _ in 0..30 {
+        let body = http_get(&server_addr, "app.echom.test", &ca_pem).await;
+        if body.contains("beta-ok") && !body.contains("alpha-ok") {
+            only_beta += 1;
+            if only_beta == 3 {
+                break;
+            }
+        } else {
+            only_beta = 0;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(only_beta, 3, "the remaining agent did not keep the name");
+    drop(second);
+    server.shutdown().await.unwrap();
+}
+
 fn endpoint(
     server: &str,
     token: &str,

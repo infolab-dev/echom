@@ -1,9 +1,10 @@
 //! In-memory hostname map.
 //!
-//! Lookups do not touch the database. When an agent disconnects, its names stay
-//! reserved for a grace period so the same user can bind them again. Another
-//! user cannot take them until the grace period ends. Traffic is served only
-//! while the route is live.
+//! Lookups do not touch the database. Several agents of one user may bind the
+//! same name; each public connection takes the next live agent. When the last
+//! agent of that user disconnects, the name stays reserved for the grace period.
+//! Another user cannot take it until that period ends. Traffic is served only
+//! by a live agent.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -22,15 +23,21 @@ pub struct Route {
     pub allow: Vec<AllowNet>,
 }
 
-struct Entry {
+struct Member {
     route: Route,
     live: bool,
     drain_deadline: Option<Instant>,
 }
 
+#[derive(Default)]
+struct Pool {
+    members: Vec<Member>,
+    next: usize,
+}
+
 #[derive(Clone, Default)]
 pub struct Router {
-    inner: std::sync::Arc<Mutex<HashMap<String, Entry>>>,
+    inner: std::sync::Arc<Mutex<HashMap<String, Pool>>>,
 }
 
 #[derive(Debug)]
@@ -49,85 +56,132 @@ impl Router {
     pub fn insert(&self, hostname: &str, route: Route, now: Instant) -> Result<(), HostInUse> {
         let mut map = self.inner.lock().expect("router lock");
         gc(&mut map, now);
-        if let Some(existing) = map.get(hostname) {
-            if existing.blocks(now) && existing.route.user_id != route.user_id {
+        if let Some(pool) = map.get(hostname) {
+            if pool
+                .members
+                .iter()
+                .any(|member| member.blocks(now) && member.route.user_id != route.user_id)
+            {
                 return Err(HostInUse);
             }
         }
-        map.insert(
-            hostname.to_string(),
-            Entry {
+        let pool = map.entry(hostname.to_string()).or_default();
+        if let Some(member) = pool.members.iter_mut().find(|member| {
+            member.route.session_id == route.session_id && member.route.tunnel_id == route.tunnel_id
+        }) {
+            *member = Member {
                 route,
                 live: true,
                 drain_deadline: None,
-            },
-        );
+            };
+        } else {
+            pool.members.push(Member {
+                route,
+                live: true,
+                drain_deadline: None,
+            });
+        }
         Ok(())
     }
 
     pub fn list(&self, now: Instant) -> Vec<ListedRoute> {
         let mut map = self.inner.lock().expect("router lock");
         gc(&mut map, now);
-        let mut rows: Vec<_> = map
-            .iter()
-            .map(|(hostname, entry)| ListedRoute {
-                hostname: hostname.clone(),
-                user_id: entry.route.user_id.clone(),
-                session_id: entry.route.session_id.clone(),
-                local_display: entry.route.local_display.clone(),
-                live: entry.live,
-            })
-            .collect();
-        rows.sort_by(|left, right| left.hostname.cmp(&right.hostname));
+        let mut rows = Vec::new();
+        for (hostname, pool) in map.iter() {
+            for member in &pool.members {
+                rows.push(ListedRoute {
+                    hostname: hostname.clone(),
+                    user_id: member.route.user_id.clone(),
+                    session_id: member.route.session_id.clone(),
+                    local_display: member.route.local_display.clone(),
+                    live: member.live,
+                });
+            }
+        }
+        rows.sort_by(|left, right| {
+            left.hostname
+                .cmp(&right.hostname)
+                .then(left.session_id.cmp(&right.session_id))
+        });
         rows
     }
 
     pub fn lookup(&self, hostname: &str, now: Instant) -> Option<Route> {
         let mut map = self.inner.lock().expect("router lock");
         gc(&mut map, now);
-        if let Some(entry) = map.get(hostname) {
-            if entry.live {
-                return Some(entry.route.clone());
+        if let Some(pool) = map.get_mut(hostname) {
+            if let Some(route) = pool.pick() {
+                return Some(route);
             }
             // An exact name in its grace period stays reserved. The wildcard
             // endpoint must not serve it for another user.
-            if entry.blocks(now) {
+            if pool.reserves(now) {
                 return None;
             }
         }
         let pattern = crate::access::suffix_pattern(hostname)?;
-        map.get(&pattern)
-            .filter(|entry| entry.live)
-            .map(|entry| entry.route.clone())
+        map.get_mut(&pattern)?.pick()
     }
 
     pub fn release(&self, session_id: &str, tunnel_id: &str) {
         let mut map = self.inner.lock().expect("router lock");
-        map.retain(|_, entry| {
-            !(entry.route.session_id == session_id && entry.route.tunnel_id == tunnel_id)
-        });
+        for pool in map.values_mut() {
+            pool.members.retain(|member| {
+                !(member.route.session_id == session_id && member.route.tunnel_id == tunnel_id)
+            });
+        }
+        map.retain(|_, pool| !pool.members.is_empty());
     }
 
     pub fn drain_session(&self, session_id: &str, now: Instant, grace: Duration) {
         let mut map = self.inner.lock().expect("router lock");
-        for entry in map.values_mut() {
-            if entry.live && entry.route.session_id == session_id {
-                entry.live = false;
-                entry.drain_deadline = Some(now + grace);
+        for pool in map.values_mut() {
+            for member in &mut pool.members {
+                if member.live && member.route.session_id == session_id {
+                    member.live = false;
+                    member.drain_deadline = Some(now + grace);
+                }
             }
         }
         gc(&mut map, now);
     }
 }
 
-impl Entry {
+impl Pool {
+    fn pick(&mut self) -> Option<Route> {
+        let live: Vec<usize> = self
+            .members
+            .iter()
+            .enumerate()
+            .filter(|(_, member)| member.live)
+            .map(|(index, _)| index)
+            .collect();
+        if live.is_empty() {
+            return None;
+        }
+        let choice = live[self.next % live.len()];
+        self.next = self.next.wrapping_add(1);
+        Some(self.members[choice].route.clone())
+    }
+
+    fn reserves(&self, now: Instant) -> bool {
+        self.members.iter().any(|member| member.blocks(now))
+    }
+}
+
+impl Member {
     fn blocks(&self, now: Instant) -> bool {
         self.live || self.drain_deadline.is_some_and(|deadline| now < deadline)
     }
 }
 
-fn gc(map: &mut HashMap<String, Entry>, now: Instant) {
-    map.retain(|_, entry| entry.live || entry.blocks(now));
+fn gc(map: &mut HashMap<String, Pool>, now: Instant) {
+    for pool in map.values_mut() {
+        pool.members
+            .retain(|member| member.live || member.blocks(now));
+    }
+    map.retain(|_, pool| !pool.members.is_empty());
 }
 
 #[cfg(test)]
@@ -146,23 +200,34 @@ mod tests {
     }
 
     #[test]
-    fn same_user_replaces_and_other_user_waits_out_grace() {
+    fn the_same_user_pools_agents_and_another_user_waits_out_grace() {
         let router = Router::default();
         let start = Instant::now();
         router
             .insert("app.echom.test", route("alice", "s1"), start)
             .unwrap();
-        assert!(router.lookup("app.echom.test", start).is_some());
-
         router
             .insert("app.echom.test", route("alice", "s2"), start)
             .unwrap();
         assert_eq!(
             router.lookup("app.echom.test", start).unwrap().session_id,
+            "s1"
+        );
+        assert_eq!(
+            router.lookup("app.echom.test", start).unwrap().session_id,
             "s2"
+        );
+        assert_eq!(
+            router.lookup("app.echom.test", start).unwrap().session_id,
+            "s1"
         );
 
         router.drain_session("s2", start, Duration::from_secs(20));
+        assert_eq!(
+            router.lookup("app.echom.test", start).unwrap().session_id,
+            "s1"
+        );
+        router.drain_session("s1", start, Duration::from_secs(20));
         assert!(router.lookup("app.echom.test", start).is_none());
         assert!(router
             .insert("app.echom.test", route("bob", "s3"), start)
@@ -179,11 +244,33 @@ mod tests {
     }
 
     #[test]
+    fn rebinding_the_same_tunnel_replaces_that_agent() {
+        let router = Router::default();
+        let now = Instant::now();
+        router
+            .insert("app.echom.test", route("alice", "s1"), now)
+            .unwrap();
+        let mut again = route("alice", "s1");
+        again.local_display = "127.0.0.1:4000".to_string();
+        router.insert("app.echom.test", again, now).unwrap();
+        let listed = router.list(now);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].local_display, "127.0.0.1:4000");
+        assert_eq!(
+            router.lookup("app.echom.test", now).unwrap().local_display,
+            "127.0.0.1:4000"
+        );
+    }
+
+    #[test]
     fn a_wildcard_route_covers_one_label_and_an_exact_name_wins() {
         let router = Router::default();
         let now = Instant::now();
         router
             .insert("*.example.com", route("alice", "wild"), now)
+            .unwrap();
+        router
+            .insert("*.example.com", route("alice", "wild-2"), now)
             .unwrap();
         assert_eq!(
             router.lookup("shop.example.com", now).unwrap().session_id,
@@ -191,7 +278,7 @@ mod tests {
         );
         assert_eq!(
             router.lookup("other.example.com", now).unwrap().session_id,
-            "wild"
+            "wild-2"
         );
         assert!(router.lookup("a.b.example.com", now).is_none());
 
@@ -211,7 +298,7 @@ mod tests {
         assert!(router.lookup("www.example.com", now).is_none());
         assert_eq!(
             router.lookup("shop.example.com", now).unwrap().session_id,
-            "wild"
+            "wild-2"
         );
     }
 }
