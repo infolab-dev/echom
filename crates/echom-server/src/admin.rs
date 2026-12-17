@@ -945,62 +945,77 @@ fn domain_body(
     DomainBody {
         pattern: domain.pattern.clone(),
         project: domain.project_name.clone(),
-        steps: domain_steps(app, &domain.pattern),
+        guide: domain_guide(app, &domain.pattern),
         grants,
         members,
         can_manage,
     }
 }
 
-fn domain_steps(app: &App, pattern: &str) -> Vec<String> {
-    let ips = if app.public_ips.is_empty() {
-        "this server's public address".to_string()
-    } else {
-        app.public_ips
-            .iter()
-            .map(|ip| ip.to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let under_base = pattern.ends_with(&format!(".{}", app.base_domain));
-    let mut steps = Vec::new();
-    if under_base {
-        steps.push(format!(
-            "This name is under {}. No DNS change is required.",
-            app.base_domain
-        ));
-    } else if let Some(zone) = pattern.strip_prefix("*.") {
-        steps.push(format!(
-            "Load a certificate that already contains {pattern}. echom does not issue this wildcard."
-        ));
-        steps.push(format!(
-            "Point each one-label name under {zone} at {ips} with an A or AAAA record."
-        ));
-    } else {
-        steps.push(format!(
-            "Point {pattern} at {ips} with an A or AAAA record."
-        ));
-        if app.acme.is_some() {
-            steps.push(
-                "The first bind requests an HTTP-01 certificate. Port 80 on this server must reach echom while that happens."
-                    .to_string(),
-            );
-        } else {
-            steps.push(
-                "ACME is off. Load a certificate for this name before visitors can trust it."
-                    .to_string(),
-            );
-        }
-    }
+fn domain_guide(app: &App, pattern: &str) -> DomainGuide {
+    let server = format!("{}:{}", app.base_domain, app.public_port);
     let quoted = if pattern.starts_with("*.") {
         format!("'{pattern}'")
     } else {
         pattern.to_string()
     };
-    steps.push(format!(
-        "Assign the name to a user. They run: echom http 3000 --domain {quoted}"
-    ));
-    steps
+    let command = format!("echom http 3000 --domain {quoted}");
+    let config = format!("server = \"{server}\"\ntoken = \"<authtoken>\"");
+    let under_base = pattern.ends_with(&format!(".{}", app.base_domain));
+    if under_base {
+        return DomainGuide {
+            records: Vec::new(),
+            certificate: Vec::new(),
+            note: format!(
+                "This name is under {}. It is already on the certificate for *.{}, so no DNS record and no extra certificate are required. The agent still connects to {server}.",
+                app.base_domain, app.base_domain
+            ),
+            command,
+            config,
+        };
+    }
+    let dns_name = pattern.to_string();
+    let records = if app.public_ips.is_empty() {
+        vec![DnsRecord {
+            kind: "A".to_string(),
+            name: dns_name,
+            value: "public address is not configured".to_string(),
+        }]
+    } else {
+        app.public_ips
+            .iter()
+            .map(|ip| DnsRecord {
+                kind: if ip.is_ipv4() { "A" } else { "AAAA" }.to_string(),
+                name: dns_name.clone(),
+                value: ip.to_string(),
+            })
+            .collect()
+    };
+    if app.acme.is_some() && !pattern.starts_with("*.") {
+        return DomainGuide {
+            records,
+            certificate: Vec::new(),
+            note: "The first bind asks the certificate authority for this exact name over HTTP-01. Port 80 must reach echom while that happens. The agent connects to the base domain, not to this hostname.".to_string(),
+            command,
+            config,
+        };
+    }
+    let dir = app.data_dir.join("custom-certs").join(pattern);
+    let note = if pattern.starts_with("*.") {
+        format!("echom does not issue {pattern}. The certificate files must already contain that name. Restart echom-server after saving them. The agent connects to {server}.")
+    } else {
+        format!("ACME is off. Save a certificate that contains {pattern}, then restart echom-server. The agent connects to {server}.")
+    };
+    DomainGuide {
+        records,
+        certificate: vec![
+            dir.join("cert.pem").display().to_string(),
+            dir.join("key.pem").display().to_string(),
+        ],
+        note,
+        command,
+        config,
+    }
 }
 
 #[derive(Debug)]
@@ -1240,10 +1255,27 @@ struct DomainsBody {
 struct DomainBody {
     pattern: String,
     project: String,
-    steps: Vec<String>,
+    guide: DomainGuide,
     grants: Vec<GrantBody>,
     members: Vec<String>,
     can_manage: bool,
+}
+
+#[derive(Serialize)]
+struct DomainGuide {
+    records: Vec<DnsRecord>,
+    certificate: Vec<String>,
+    note: String,
+    command: String,
+    config: String,
+}
+
+#[derive(Serialize)]
+struct DnsRecord {
+    #[serde(rename = "type")]
+    kind: String,
+    name: String,
+    value: String,
 }
 
 #[derive(Deserialize)]
@@ -1680,5 +1712,38 @@ mod tests {
             .status(),
             StatusCode::OK
         );
+    }
+
+    #[tokio::test]
+    async fn the_domain_guide_lists_the_address_and_certificate_files() {
+        let mut app = state().await.app;
+        app.public_ips = vec![
+            "203.0.113.10".parse().unwrap(),
+            "2001:db8::1".parse().unwrap(),
+        ];
+        app.data_dir = std::path::PathBuf::from("/var/lib/echom");
+        let guide = domain_guide(&app, "preview.example.com");
+        assert_eq!(guide.records[0].kind, "A");
+        assert_eq!(guide.records[0].name, "preview.example.com");
+        assert_eq!(guide.records[0].value, "203.0.113.10");
+        assert_eq!(guide.records[1].kind, "AAAA");
+        assert_eq!(guide.records[1].value, "2001:db8::1");
+        assert_eq!(
+            guide.certificate,
+            vec![
+                "/var/lib/echom/custom-certs/preview.example.com/cert.pem".to_string(),
+                "/var/lib/echom/custom-certs/preview.example.com/key.pem".to_string(),
+            ]
+        );
+        assert_eq!(
+            guide.command,
+            "echom http 3000 --domain preview.example.com"
+        );
+        assert!(guide.config.contains("server = \"echom.test:443\""));
+        let wildcard = domain_guide(&app, "*.example.com");
+        assert_eq!(wildcard.records[0].name, "*.example.com");
+        let owned = domain_guide(&app, "app.echom.test");
+        assert!(owned.records.is_empty());
+        assert!(owned.certificate.is_empty());
     }
 }

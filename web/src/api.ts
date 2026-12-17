@@ -50,10 +50,20 @@ export type Project = {
 
 export type Grant = { pattern: string; user: string };
 
+export type DnsRecord = { type: string; name: string; value: string };
+
+export type DomainGuide = {
+  records: DnsRecord[];
+  certificate: string[];
+  note: string;
+  command: string;
+  config: string;
+};
+
 export type Domain = {
   pattern: string;
   project: string;
-  steps: string[];
+  guide: DomainGuide;
   grants: Grant[];
   members: string[];
   can_manage: boolean;

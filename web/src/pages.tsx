@@ -4,6 +4,7 @@ import {
   endpointUrl,
   quoteDomain,
   type Domain,
+  type DomainGuide,
   type Grant,
   type Me,
   type Project,
@@ -157,6 +158,56 @@ export function Domains({ me }: { me: Me }) {
   );
 }
 
+function DomainGuideView({ guide }: { guide: DomainGuide }) {
+  return (
+    <div className="guide">
+      {guide.records.length > 0 ? (
+        <>
+          <h3>DNS</h3>
+          <table>
+            <thead>
+              <tr><th>Type</th><th>Name</th><th>Value</th></tr>
+            </thead>
+            <tbody>
+              {guide.records.map((record) => (
+                <tr key={`${record.type}-${record.name}-${record.value}`}>
+                  <td>{record.type}</td>
+                  <td className="mono">{record.name}</td>
+                  <td>
+                    <div className="url">
+                      <span className="mono">{record.value}</span>
+                      <Copy text={record.value} />
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      ) : null}
+      <p>{guide.note}</p>
+      {guide.certificate.length > 0 ? (
+        <>
+          <h3>Certificate</h3>
+          {guide.certificate.map((file) => (
+            <div className="cli" key={file}>
+              <code>{file}</code>
+              <Copy text={file} />
+            </div>
+          ))}
+        </>
+      ) : null}
+      <h3>Agent</h3>
+      <p className="hint">~/.config/echom/config.toml</p>
+      <div className="cli">
+        <pre>{guide.config}</pre>
+        <Copy text={guide.config} />
+      </div>
+      <Cli command={guide.command} />
+    </div>
+  );
+}
+
 function DomainCard({ domain, onChange }: { domain: Domain; onChange: () => void }) {
   const [error, setError] = useState("");
   async function run(path: string, body: unknown) {
@@ -181,9 +232,7 @@ function DomainCard({ domain, onChange }: { domain: Domain; onChange: () => void
           </button>
         ) : null}
       </div>
-      <ol className="steps">
-        {domain.steps.map((step) => <li key={step}>{step}</li>)}
-      </ol>
+      <DomainGuideView guide={domain.guide} />
       {domain.grants.length > 0 ? (
         <table>
           <thead>
