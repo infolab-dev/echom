@@ -326,6 +326,13 @@ impl Store {
         Ok(())
     }
 
+    pub async fn remove_grant_if_present(&self, pattern: &str) -> anyhow::Result<()> {
+        let pattern = parse_grant_pattern(pattern).map_err(anyhow::Error::msg)?;
+        let sql = self.sql("DELETE FROM grants WHERE pattern = $1");
+        self.execute(&sql, &[pattern.as_str()]).await?;
+        Ok(())
+    }
+
     /// Owner of an exact hostname or a `*.zone` pattern.
     pub async fn grant_owner(&self, pattern: &str) -> anyhow::Result<Option<String>> {
         let sql = self.sql("SELECT user_id FROM grants WHERE pattern = $1");

@@ -14,6 +14,13 @@ use tokio_rustls::TlsConnector;
 
 use crate::accounts::SmtpSettings;
 
+/// Open the configured server and finish the greeting, including STARTTLS and AUTH.
+pub async fn probe(settings: &SmtpSettings) -> anyhow::Result<()> {
+    let mut io = handshake(settings).await?;
+    let _ = write_line(&mut io, "QUIT").await;
+    Ok(())
+}
+
 pub async fn send(
     settings: &SmtpSettings,
     to: &str,
@@ -26,6 +33,25 @@ pub async fn send(
     if settings.from.bytes().any(|byte| byte.is_ascii_whitespace()) {
         bail!("smtp from is invalid");
     }
+    let mut io = handshake(settings).await?;
+    write_line(&mut io, &format!("MAIL FROM:<{}>", settings.from)).await?;
+    read_code(&mut io, 250).await?;
+    write_line(&mut io, &format!("RCPT TO:<{to}>")).await?;
+    read_code(&mut io, 250).await?;
+    write_line(&mut io, "DATA").await?;
+    read_code(&mut io, 354).await?;
+    let message = format!(
+        "From: {}\r\nTo: {to}\r\nSubject: {subject}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}\r\n.\r\n",
+        settings.from
+    );
+    io.write_all(message.as_bytes()).await?;
+    io.flush().await?;
+    read_code(&mut io, 250).await?;
+    let _ = write_line(&mut io, "QUIT").await;
+    Ok(())
+}
+
+async fn handshake(settings: &SmtpSettings) -> anyhow::Result<SmtpIo> {
     let stream = TcpStream::connect((settings.host.as_str(), settings.port))
         .await
         .with_context(|| format!("failed to connect to smtp {}", settings.host))?;
@@ -58,21 +84,7 @@ pub async fn send(
         write_line(&mut io, &format!("AUTH PLAIN {encoded}")).await?;
         read_code(&mut io, 235).await?;
     }
-    write_line(&mut io, &format!("MAIL FROM:<{}>", settings.from)).await?;
-    read_code(&mut io, 250).await?;
-    write_line(&mut io, &format!("RCPT TO:<{to}>")).await?;
-    read_code(&mut io, 250).await?;
-    write_line(&mut io, "DATA").await?;
-    read_code(&mut io, 354).await?;
-    let message = format!(
-        "From: {}\r\nTo: {to}\r\nSubject: {subject}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}\r\n.\r\n",
-        settings.from
-    );
-    io.write_all(message.as_bytes()).await?;
-    io.flush().await?;
-    read_code(&mut io, 250).await?;
-    let _ = write_line(&mut io, "QUIT").await;
-    Ok(())
+    Ok(io)
 }
 
 enum SmtpIo {

@@ -75,3 +75,7 @@ export function ErrorText({ children }: { children: string }) {
   if (!children) return null;
   return <p className="error">{children}</p>;
 }
+
+export function confirmAction(message: string): boolean {
+  return window.confirm(message);
+}

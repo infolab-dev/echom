@@ -157,6 +157,15 @@ impl Store {
         Ok(user_row(&row[..7]))
     }
 
+    pub async fn password_matches(&self, name: &str, password: &str) -> anyhow::Result<bool> {
+        let sql = self.sql("SELECT COALESCE(password_hash, '') FROM users WHERE name = $1");
+        let rows = self.fetch_all(&sql, &[name], 1).await?;
+        let Some(row) = rows.into_iter().next() else {
+            bail!("user not found");
+        };
+        Ok(!row[0].is_empty() && verify_password(password, &row[0]))
+    }
+
     pub async fn set_password(&self, name: &str, password: &str) -> anyhow::Result<()> {
         check_password(password)?;
         let hash = hash_password(password)?;
@@ -182,6 +191,24 @@ impl Store {
         let updated = self.execute(&sql, &[role, name]).await?;
         if updated == 0 {
             bail!("user not found");
+        }
+        Ok(())
+    }
+
+    pub async fn delete_user(&self, name: &str) -> anyhow::Result<()> {
+        let user = self.user_by_name(name).await?;
+        if user.role == "admin" && self.admin_count().await? <= 1 {
+            bail!("the last administrator cannot be deleted");
+        }
+        for sql in [
+            "DELETE FROM email_tokens WHERE user_id = $1",
+            "DELETE FROM sessions WHERE user_id = $1",
+            "DELETE FROM tokens WHERE user_id = $1",
+            "DELETE FROM grants WHERE user_id = $1",
+            "DELETE FROM project_members WHERE user_id = $1",
+            "DELETE FROM users WHERE id = $1",
+        ] {
+            self.execute(&self.sql(sql), &[user.id.as_str()]).await?;
         }
         Ok(())
     }
@@ -388,6 +415,78 @@ impl Store {
         Ok(())
     }
 
+    pub async fn delete_project(&self, project_id: &str) -> anyhow::Result<()> {
+        let domains = self.project_domain_patterns(project_id).await?;
+        for pattern in domains {
+            self.remove_domain(&pattern).await?;
+            self.drop_grants_owned_by_domain(&pattern).await?;
+        }
+        self.execute(
+            &self.sql("DELETE FROM project_members WHERE project_id = $1"),
+            &[project_id],
+        )
+        .await?;
+        let deleted = self
+            .execute(
+                &self.sql("DELETE FROM projects WHERE id = $1"),
+                &[project_id],
+            )
+            .await?;
+        if deleted == 0 {
+            bail!("project not found");
+        }
+        Ok(())
+    }
+
+    pub async fn project_domain_patterns(&self, project_id: &str) -> anyhow::Result<Vec<String>> {
+        let sql = self.sql("SELECT pattern FROM domains WHERE project_id = $1 ORDER BY pattern");
+        let rows = self.fetch_all(&sql, &[project_id], 1).await?;
+        Ok(rows.into_iter().map(|row| row[0].clone()).collect())
+    }
+
+    pub async fn connected_patterns(&self) -> anyhow::Result<Vec<String>> {
+        let sql = self.sql("SELECT pattern FROM domains");
+        let rows = self.fetch_all(&sql, &[], 1).await?;
+        Ok(rows.into_iter().map(|row| row[0].clone()).collect())
+    }
+
+    /// Remove grants that this domain was the reason to keep.
+    ///
+    /// An exact domain drops the grant for that same name. A wildcard drops
+    /// covered grants unless another connected domain still names them.
+    pub async fn drop_grants_owned_by_domain(&self, domain: &str) -> anyhow::Result<()> {
+        let remaining = self.connected_patterns().await?;
+        let grants = self.list_grants().await?;
+        for grant in grants {
+            if grant_belongs_on_domain(domain, &grant.pattern, &remaining) {
+                self.remove_grant_if_present(&grant.pattern).await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn drop_member_grants(
+        &self,
+        project_id: &str,
+        user_name: &str,
+    ) -> anyhow::Result<()> {
+        let domains = self.project_domain_patterns(project_id).await?;
+        let remaining = self.connected_patterns().await?;
+        let grants = self.list_grants().await?;
+        for grant in grants {
+            if grant.user_name != user_name {
+                continue;
+            }
+            if domains
+                .iter()
+                .any(|domain| grant_belongs_on_domain(domain, &grant.pattern, &remaining))
+            {
+                self.remove_grant_if_present(&grant.pattern).await?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn list_member_names(
         &self,
         project_id: &str,
@@ -489,7 +588,23 @@ impl Store {
         }
         suffix_pattern(pattern).as_deref() == Some(domain) && pattern.ends_with(zone)
     }
+}
 
+/// True when `grant` should be listed, and revoked, with `domain`.
+///
+/// An exact connected name owns its own grant. A wildcard owns a covered
+/// grant only when that exact name is not itself connected.
+pub fn grant_belongs_on_domain(domain: &str, grant: &str, connected: &[String]) -> bool {
+    if !Store::domain_covers(domain, grant) {
+        return false;
+    }
+    if domain == grant {
+        return true;
+    }
+    !connected.iter().any(|pattern| pattern == grant)
+}
+
+impl Store {
     pub async fn smtp(&self) -> anyhow::Result<Option<SmtpSettings>> {
         let host = self.setting("smtp_host").await?.unwrap_or_default();
         if host.is_empty() {

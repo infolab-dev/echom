@@ -1,11 +1,13 @@
 import { useEffect, useState } from "react";
-import { Navigate, Route, Routes } from "react-router-dom";
+import { Navigate, Route, Routes, useNavigate } from "react-router-dom";
 import { api, sessionKey, type Me, type SetupStatus } from "./api";
 import { AuthScreen } from "./auth";
-import { Authtokens, Domains, Endpoints, Projects, SettingsPage, Users } from "./pages";
+import { Account, Authtokens, Domains, Endpoints, Projects, SettingsPage, Users } from "./pages";
 import { Shell } from "./shell";
+import { Logo } from "./ui";
 
 export function App() {
+  const navigate = useNavigate();
   const [status, setStatus] = useState<SetupStatus | null>(null);
   const [me, setMe] = useState<Me | null>(null);
   const [error, setError] = useState("");
@@ -38,13 +40,18 @@ export function App() {
     const next = await api<SetupStatus>("/api/setup");
     setStatus(next);
     setMe(profile);
+    navigate("/endpoints", { replace: true });
   }
 
   if (error) {
     return <main className="auth"><p className="error">{error}</p></main>;
   }
   if (!status) {
-    return <main className="auth"><LogoWait /></main>;
+    return (
+      <main className="auth">
+        <LogoWait />
+      </main>
+    );
   }
   if (!me) {
     return <AuthScreen status={status} onEnter={enter} />;
@@ -56,6 +63,7 @@ export function App() {
         setMe(null);
         api<SetupStatus>("/api/setup").then(setStatus).catch(() => undefined);
       }}
+      onProfile={setMe}
     >
       <Routes>
         <Route path="/" element={<Navigate to="/endpoints" replace />} />
@@ -63,7 +71,8 @@ export function App() {
         <Route path="/domains" element={<Domains me={me} />} />
         <Route path="/projects" element={<Projects me={me} />} />
         <Route path="/authtokens" element={<Authtokens />} />
-        <Route path="/users" element={me.role === "admin" ? <Users /> : <Navigate to="/endpoints" replace />} />
+        <Route path="/account" element={<Account me={me} onProfile={setMe} />} />
+        <Route path="/users" element={me.role === "admin" ? <Users me={me} /> : <Navigate to="/endpoints" replace />} />
         <Route path="/settings" element={me.role === "admin" ? <SettingsPage /> : <Navigate to="/endpoints" replace />} />
         <Route path="*" element={<Navigate to="/endpoints" replace />} />
       </Routes>
@@ -72,5 +81,10 @@ export function App() {
 }
 
 function LogoWait() {
-  return <p style={{ color: "var(--muted)" }}>Loading…</p>;
+  return (
+    <div className="wait">
+      <Logo compact />
+      <p>Loading…</p>
+    </div>
+  );
 }

@@ -96,7 +96,7 @@ echom http PORT [--host 127.0.0.1] [--domain NAME]
 
 `https://{base_domain}/` is the panel. Other hostnames stay tunnels. The interface is the React app in [`web/`](web/). `npm run build` there writes `web/dist`, and `echom-server` embeds that directory, so a server build does not need Node when `web/dist` is already present. The server starts with no administrator. The first visitor creates that account, with a username, a password, and an optional email. Later visitors sign in with a username or a confirmed email.
 
-An administrator can add users, turn self-registration off, and save SMTP settings so a new email address receives a confirmation link. A project administrator can connect a domain to that project and assign names inside it to members. Each person creates their own agent token on the Authtokens page. The token starts with `ehm_` and is shown once. A panel session cannot bind a tunnel.
+An administrator can add users, turn self-registration off, and save SMTP settings so a new email address receives a confirmation link. Saving mail settings checks that the server answers. A project administrator can connect a domain to that project and assign names inside it to members. Disconnecting a domain or removing a member takes back the names that belonged to that domain or project. Each person creates their own agent token on the Authtokens page. The token starts with `ehm_` and is shown once. A panel session cannot bind a tunnel.
 
 The CLI still creates users, tokens, and grants. A user created only from the CLI has no password until one is set in the panel. `admin_token` in an older config file is ignored.
 

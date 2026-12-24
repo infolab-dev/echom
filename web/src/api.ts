@@ -22,6 +22,7 @@ export type Me = {
   ephemeral: boolean;
   email_verified: boolean;
   base_domain: string;
+  public_port: number;
   projects: { id: string; name: string; role: string }[];
 };
 
@@ -103,20 +104,43 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (init.body) headers.set("Content-Type", "application/json");
   const response = await fetch(path, { ...init, headers });
   const text = await response.text();
-  const body = text ? (JSON.parse(text) as { error?: string }) : null;
+  let body: { error?: string } | null = null;
+  if (text) {
+    try {
+      body = JSON.parse(text) as { error?: string };
+    } catch {
+      throw new ApiError(response.statusText || "Request failed", response.status);
+    }
+  }
   if (!response.ok) {
     throw new ApiError(body?.error || response.statusText, response.status);
   }
   return body as T;
 }
 
-export function endpointUrl(hostname: string, baseDomain: string): string {
+export function endpointUrl(hostname: string, baseDomain: string, publicPort = 443): string {
   if (hostname.startsWith("tcp:")) {
     return `tcp://${baseDomain}:${hostname.slice(4)}`;
   }
-  return `https://${hostname}`;
+  if (publicPort === 443) return `https://${hostname}`;
+  return `https://${hostname}:${publicPort}`;
 }
 
 export function quoteDomain(pattern: string): string {
   return pattern.startsWith("*.") ? `'${pattern}'` : pattern;
+}
+
+export function formatStamp(value: string): string {
+  const millis = Number(value);
+  if (!Number.isFinite(millis) || millis <= 0) return value;
+  return new Date(millis).toISOString().replace(".000Z", "Z");
+}
+
+export function startCommand(me: Me, grants: Grant[]): string {
+  if (grants.length === 1) {
+    return `echom http 3000 --domain ${quoteDomain(grants[0].pattern)}`;
+  }
+  if (me.ephemeral) return "echom http 3000";
+  if (grants.length > 1) return "echom http 3000 --domain HOSTNAME";
+  return "";
 }

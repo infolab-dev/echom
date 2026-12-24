@@ -9,24 +9,40 @@ const traffic = [
   ["Projects", "/projects", Folder],
 ] as const;
 
-const account = [["Authtokens", "/authtokens", Key]] as const;
+const account = [
+  ["Authtokens", "/authtokens", Key],
+  ["Account", "/account", Person],
+] as const;
 const instance = [
   ["Users", "/users", People],
   ["Settings", "/settings", Sliders],
 ] as const;
 
-export function Shell({ me, onSignedOut, children }: { me: Me; onSignedOut: () => void; children: ReactNode }) {
+export function Shell({
+  me,
+  onSignedOut,
+  children,
+}: {
+  me: Me;
+  onSignedOut: () => void;
+  onProfile: (me: Me) => void;
+  children: ReactNode;
+}) {
   const admin = me.role === "admin";
+  const projectAdmin = me.projects.some((project) => project.role === "admin");
   const [notice] = useState(() => {
     const value = sessionStorage.getItem("echom-notice") || "";
     sessionStorage.removeItem("echom-notice");
     return value;
   });
+  const role = admin ? "Administrator" : projectAdmin ? "Project admin" : "Member";
   return (
     <div className="shell">
       <aside className="side">
-        <Logo />
-        <div className="domain">{me.base_domain}</div>
+        <div className="side-top">
+          <Logo />
+          <div className="domain">{me.base_domain}</div>
+        </div>
         <nav>
           <div className="nav-label">Traffic</div>
           {traffic.map(([label, to, Icon]) => (
@@ -47,7 +63,7 @@ export function Shell({ me, onSignedOut, children }: { me: Me; onSignedOut: () =
         </nav>
         <div className="side-foot">
           <div className="who">{me.name}</div>
-          <div className="role">{admin ? "Administrator" : "Member"}</div>
+          <div className="role">{role}</div>
           <button
             className="secondary"
             type="button"
@@ -108,6 +124,14 @@ function Key() {
     <svg viewBox="0 0 24 24">
       <circle cx="8" cy="14" r="3.2" />
       <path d="M11 14h9l-2 2M18 14l2-2" />
+    </svg>
+  );
+}
+function Person() {
+  return (
+    <svg viewBox="0 0 24 24">
+      <circle cx="12" cy="8" r="3.2" />
+      <path d="M5 19c.8-3 3.2-4.5 7-4.5s6.2 1.5 7 4.5" />
     </svg>
   );
 }

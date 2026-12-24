@@ -20,7 +20,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::server::TlsStream;
 
 use crate::access::{parse_grant_pattern, under_base};
-use crate::accounts::Domain;
+use crate::accounts::{grant_belongs_on_domain, Domain};
 use crate::agent::{check_custom_dns, ensure_custom_certificate};
 use crate::serve::App;
 use crate::store::{Store, User};
@@ -50,16 +50,21 @@ fn router(state: AdminState) -> Router {
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .route("/api/me", get(me))
+        .route("/api/me/password", post(change_own_password))
+        .route("/api/me/verify", post(resend_verification))
         .route("/api/sessions", get(sessions))
         .route("/api/users", get(list_users).post(create_user))
         .route("/api/users/{name}/role", post(set_role))
         .route("/api/users/{name}/password", post(set_password))
         .route("/api/users/{name}/ephemeral", post(set_ephemeral))
+        .route("/api/users/{name}/remove", post(remove_user))
         .route("/api/tokens", get(list_tokens).post(create_token))
         .route("/api/tokens/{id}/revoke", post(revoke_token))
         .route("/api/projects", get(list_projects).post(create_project))
         .route("/api/projects/{id}/members", post(add_member))
+        .route("/api/projects/{id}/members/role", post(set_project_role))
         .route("/api/projects/{id}/members/remove", post(remove_member))
+        .route("/api/projects/{id}/remove", post(remove_project))
         .route("/api/domains", get(list_domains).post(add_domain))
         .route("/api/domains/assign", post(assign_domain))
         .route("/api/domains/remove", post(remove_domain))
@@ -67,6 +72,7 @@ fn router(state: AdminState) -> Router {
         .route("/api/grants", get(list_grants))
         .route("/api/grants/remove", post(remove_grant))
         .route("/api/settings", get(get_settings).post(save_settings))
+        .route("/api/settings/check", post(check_smtp))
         .fallback(fallback)
         .with_state(state)
 }
@@ -164,7 +170,7 @@ async fn setup(
             body.email.as_deref(),
             &body.password,
             "admin",
-            true,
+            false,
         )
         .await
         .map_err(ApiError::from)?;
@@ -250,6 +256,7 @@ async fn me(State(state): State<AdminState>, headers: HeaderMap) -> Result<Json<
         ephemeral: user.ephemeral,
         email_verified: user.email_verified,
         base_domain: state.app.base_domain.clone(),
+        public_port: state.app.public_port,
         projects: projects
             .into_iter()
             .map(|project| ProjectBody {
@@ -360,6 +367,68 @@ async fn set_role(
         .app
         .store
         .set_role(&name, &body.role)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn change_own_password(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Json(body): Json<OwnPassword>,
+) -> Result<StatusCode, ApiError> {
+    let user = caller(&state, &headers).await?;
+    let matches = state
+        .app
+        .store
+        .password_matches(&user.name, &body.current)
+        .await
+        .map_err(ApiError::from)?;
+    if !matches {
+        return Err(ApiError::unauthorized_message(
+            "current password is not valid",
+        ));
+    }
+    state
+        .app
+        .store
+        .set_password(&user.name, &body.password)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn resend_verification(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+) -> Result<Json<NoticeBody>, ApiError> {
+    let user = caller(&state, &headers).await?;
+    if user.email.is_none() {
+        return Err(ApiError::bad_request("this account has no email address"));
+    }
+    if user.email_verified {
+        return Err(ApiError::bad_request("this email is already confirmed"));
+    }
+    let notice = send_verification(&state.app, &user)
+        .await
+        .unwrap_or_else(|| "The confirmation email could not be sent.".to_string());
+    Ok(Json(NoticeBody { notice }))
+}
+
+async fn remove_user(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let caller = caller(&state, &headers).await?;
+    require_instance_admin(&caller)?;
+    if caller.name == name {
+        return Err(ApiError::bad_request("you cannot delete your own account"));
+    }
+    state
+        .app
+        .store
+        .delete_user(&name)
         .await
         .map_err(ApiError::from)?;
     Ok(StatusCode::NO_CONTENT)
@@ -531,6 +600,29 @@ async fn add_member(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn set_project_role(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<MemberRequest>,
+) -> Result<StatusCode, ApiError> {
+    let user = caller(&state, &headers).await?;
+    require_instance_admin(&user)?;
+    let member = state
+        .app
+        .store
+        .user_by_name(&body.user)
+        .await
+        .map_err(ApiError::from)?;
+    state
+        .app
+        .store
+        .set_member_role(&id, &member.id, &body.role)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn remove_member(
     State(state): State<AdminState>,
     headers: HeaderMap,
@@ -550,7 +642,28 @@ async fn remove_member(
     state
         .app
         .store
+        .drop_member_grants(&id, &member.name)
+        .await
+        .map_err(ApiError::from)?;
+    state
+        .app
+        .store
         .remove_member(&id, &member.id)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_project(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    require_instance_admin(&caller(&state, &headers).await?)?;
+    state
+        .app
+        .store
+        .delete_project(&id)
         .await
         .map_err(ApiError::from)?;
     Ok(StatusCode::NO_CONTENT)
@@ -574,6 +687,12 @@ async fn list_domains(
         .list_grants()
         .await
         .map_err(ApiError::from)?;
+    let connected = state
+        .app
+        .store
+        .connected_patterns()
+        .await
+        .map_err(ApiError::from)?;
     let mut body = Vec::new();
     for domain in domains {
         let can_manage = can_manage_project(&state.app.store, &user, &domain.project_id).await?;
@@ -588,7 +707,7 @@ async fn list_domains(
             .collect();
         let covered = grants
             .iter()
-            .filter(|grant| Store::domain_covers(&domain.pattern, &grant.pattern))
+            .filter(|grant| grant_belongs_on_domain(&domain.pattern, &grant.pattern, &connected))
             .map(|grant| GrantBody {
                 pattern: grant.pattern.clone(),
                 user: grant.user_name.clone(),
@@ -702,6 +821,12 @@ async fn remove_domain(
         .remove_domain(&body.domain)
         .await
         .map_err(ApiError::from)?;
+    state
+        .app
+        .store
+        .drop_grants_owned_by_domain(&body.domain)
+        .await
+        .map_err(ApiError::from)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -760,9 +885,7 @@ async fn list_grants(
         .list_grants()
         .await
         .map_err(ApiError::from)?;
-    if user.role != "admin" {
-        grants.retain(|grant| grant.user_name == user.name);
-    }
+    grants.retain(|grant| grant.user_name == user.name);
     Ok(Json(GrantsBody {
         grants: grants
             .into_iter()
@@ -847,6 +970,43 @@ async fn save_settings(
         )
         .await
         .map_err(ApiError::from)?;
+    if !body.smtp_host.trim().is_empty() {
+        let stored = state.app.store.smtp().await.map_err(ApiError::from)?;
+        if let Some(smtp) = stored {
+            crate::mail::probe(&smtp)
+                .await
+                .map_err(|err| ApiError::bad_request(&err.to_string()))?;
+        }
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn check_smtp(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Json(body): Json<SettingsBody>,
+) -> Result<StatusCode, ApiError> {
+    require_instance_admin(&caller(&state, &headers).await?)?;
+    if body.smtp_host.trim().is_empty() {
+        return Err(ApiError::bad_request("smtp host is empty"));
+    }
+    let stored = state.app.store.smtp().await.map_err(ApiError::from)?;
+    let password = if body.smtp_password.is_empty() {
+        stored.map(|smtp| smtp.password).unwrap_or_default()
+    } else {
+        body.smtp_password
+    };
+    let settings = crate::accounts::SmtpSettings {
+        host: body.smtp_host,
+        port: body.smtp_port,
+        username: body.smtp_username,
+        password,
+        from: body.smtp_from,
+        tls: body.smtp_tls,
+    };
+    crate::mail::probe(&settings)
+        .await
+        .map_err(|err| ApiError::bad_request(&err.to_string()))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -991,14 +1151,14 @@ fn domain_body(
     DomainBody {
         pattern: domain.pattern.clone(),
         project: domain.project_name.clone(),
-        guide: domain_guide(app, &domain.pattern),
+        guide: domain_guide(app, &domain.pattern, can_manage),
         grants,
         members,
         can_manage,
     }
 }
 
-fn domain_guide(app: &App, pattern: &str) -> DomainGuide {
+fn domain_guide(app: &App, pattern: &str, show_certificate: bool) -> DomainGuide {
     let server = format!("{}:{}", app.base_domain, app.public_port);
     let quoted = if pattern.starts_with("*.") {
         format!("'{pattern}'")
@@ -1062,12 +1222,17 @@ fn domain_guide(app: &App, pattern: &str) -> DomainGuide {
     } else {
         format!("ACME is off. Save a certificate that contains {pattern}, then restart echom-server. The agent connects to {server}.")
     };
-    DomainGuide {
-        records,
-        certificate: vec![
+    let certificate = if show_certificate {
+        vec![
             dir.join("cert.pem").display().to_string(),
             dir.join("key.pem").display().to_string(),
-        ],
+        ]
+    } else {
+        Vec::new()
+    };
+    DomainGuide {
+        records,
+        certificate,
         note,
         command,
         config,
@@ -1087,6 +1252,13 @@ impl ApiError {
         Self {
             status: StatusCode::UNAUTHORIZED,
             error: "unauthorized".to_string(),
+        }
+    }
+
+    fn unauthorized_message(message: &str) -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            error: message.to_string(),
         }
     }
 
@@ -1190,7 +1362,19 @@ struct MeBody {
     ephemeral: bool,
     email_verified: bool,
     base_domain: String,
+    public_port: u16,
     projects: Vec<ProjectBody>,
+}
+
+#[derive(Deserialize)]
+struct OwnPassword {
+    current: String,
+    password: String,
+}
+
+#[derive(Serialize)]
+struct NoticeBody {
+    notice: String,
 }
 
 #[derive(Serialize)]
@@ -1691,36 +1875,43 @@ mod tests {
         let received = std::sync::Arc::new(tokio::sync::Mutex::new(String::new()));
         let sink_body = received.clone();
         tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut socket = tokio::io::BufReader::new(socket);
-            let mut line = String::new();
-            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-            socket.write_all(b"220 localhost\r\n").await.unwrap();
             loop {
-                line.clear();
-                if socket.read_line(&mut line).await.unwrap() == 0 {
+                let Ok((socket, _)) = listener.accept().await else {
                     break;
-                }
-                let upper = line.to_ascii_uppercase();
-                if upper.starts_with("DATA") {
-                    socket.write_all(b"354 go\r\n").await.unwrap();
-                    let mut message = String::new();
+                };
+                let sink_body = sink_body.clone();
+                tokio::spawn(async move {
+                    let mut socket = tokio::io::BufReader::new(socket);
+                    let mut line = String::new();
+                    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+                    socket.write_all(b"220 localhost\r\n").await.unwrap();
                     loop {
                         line.clear();
-                        socket.read_line(&mut line).await.unwrap();
-                        if line.trim() == "." {
+                        if socket.read_line(&mut line).await.unwrap() == 0 {
                             break;
                         }
-                        message.push_str(&line);
+                        let upper = line.to_ascii_uppercase();
+                        if upper.starts_with("DATA") {
+                            socket.write_all(b"354 go\r\n").await.unwrap();
+                            let mut message = String::new();
+                            loop {
+                                line.clear();
+                                socket.read_line(&mut line).await.unwrap();
+                                if line.trim() == "." {
+                                    break;
+                                }
+                                message.push_str(&line);
+                            }
+                            *sink_body.lock().await = message;
+                            socket.write_all(b"250 queued\r\n").await.unwrap();
+                        } else if upper.starts_with("QUIT") {
+                            socket.write_all(b"221 bye\r\n").await.unwrap();
+                            break;
+                        } else {
+                            socket.write_all(b"250 ok\r\n").await.unwrap();
+                        }
                     }
-                    *sink_body.lock().await = message;
-                    socket.write_all(b"250 queued\r\n").await.unwrap();
-                } else if upper.starts_with("QUIT") {
-                    socket.write_all(b"221 bye\r\n").await.unwrap();
-                    break;
-                } else {
-                    socket.write_all(b"250 ok\r\n").await.unwrap();
-                }
+                });
             }
         });
         let settings = format!(
@@ -1782,7 +1973,7 @@ mod tests {
             "2001:db8::1".parse().unwrap(),
         ];
         app.data_dir = std::path::PathBuf::from("/var/lib/echom");
-        let guide = domain_guide(&app, "preview.example.com");
+        let guide = domain_guide(&app, "preview.example.com", true);
         assert_eq!(guide.records[0].kind, "A");
         assert_eq!(guide.records[0].name, "preview.example.com");
         assert_eq!(guide.records[0].value, "203.0.113.10");
@@ -1809,15 +2000,17 @@ mod tests {
             dns: None,
             prepare: None,
         });
-        let issued = domain_guide(&app, "preview.example.com");
+        let issued = domain_guide(&app, "preview.example.com", true);
         assert!(issued.issue);
         assert!(!issued.ready);
         assert!(issued.certificate.is_empty());
         assert!(issued.note.contains("Refresh"));
-        let wildcard = domain_guide(&app, "*.example.com");
+        let wildcard = domain_guide(&app, "*.example.com", true);
         assert_eq!(wildcard.records[0].name, "*.example.com");
         assert!(!wildcard.issue);
-        let owned = domain_guide(&app, "app.echom.test");
+        let owned = domain_guide(&app, "app.echom.test", true);
+        let hidden = domain_guide(&app, "preview.example.com", false);
+        assert!(hidden.certificate.is_empty());
         assert!(owned.records.is_empty());
         assert!(owned.certificate.is_empty());
         assert!(!owned.issue);
@@ -1919,5 +2112,190 @@ mod tests {
             blocked["error"],
             "echom does not issue a wildcard certificate"
         );
+    }
+
+    #[tokio::test]
+    async fn disconnecting_a_domain_or_member_drops_the_grant() {
+        let app = router(state().await);
+        let ada = json(
+            call(
+                &app,
+                "POST",
+                "/api/setup",
+                "",
+                Some(r#"{"name":"ada","password":"password1"}"#),
+            )
+            .await,
+        )
+        .await["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let me = json(call(&app, "GET", "/api/me", &ada, None).await).await;
+        assert_eq!(me["ephemeral"], false);
+        assert_eq!(me["public_port"], 443);
+        let project_id = json(
+            call(
+                &app,
+                "POST",
+                "/api/projects",
+                &ada,
+                Some(r#"{"name":"shop"}"#),
+            )
+            .await,
+        )
+        .await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/users",
+                &ada,
+                Some(r#"{"name":"bob","password":"password1","role":"user"}"#),
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+        let members = format!("/api/projects/{project_id}/members");
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &members,
+                &ada,
+                Some(r#"{"user":"bob","role":"member"}"#),
+            )
+            .await
+            .status(),
+            StatusCode::NO_CONTENT
+        );
+        for pattern in ["*.example.com", "preview.example.com", "app.echom.test"] {
+            assert_eq!(
+                call(
+                    &app,
+                    "POST",
+                    "/api/domains",
+                    &ada,
+                    Some(&format!(
+                        r#"{{"project_id":"{project_id}","pattern":"{pattern}"}}"#
+                    )),
+                )
+                .await
+                .status(),
+                StatusCode::CREATED
+            );
+        }
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/domains/assign",
+                &ada,
+                Some(r#"{"domain":"preview.example.com","user":"ada","pattern":"preview.example.com"}"#),
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/domains/assign",
+                &ada,
+                Some(r#"{"domain":"*.example.com","user":"bob","pattern":"shop.example.com"}"#),
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/domains/assign",
+                &ada,
+                Some(r#"{"domain":"app.echom.test","user":"bob","pattern":"app.echom.test"}"#),
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+        let domains = json(call(&app, "GET", "/api/domains", &ada, None).await).await;
+        let wildcard = domains["domains"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|domain| domain["pattern"] == "*.example.com")
+            .unwrap();
+        let listed: Vec<&str> = wildcard["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|grant| grant["pattern"].as_str().unwrap())
+            .collect();
+        assert_eq!(listed, vec!["shop.example.com"]);
+        let admin_grants = json(call(&app, "GET", "/api/grants", &ada, None).await).await;
+        let own: Vec<&str> = admin_grants["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|grant| grant["pattern"].as_str().unwrap())
+            .collect();
+        assert_eq!(own, vec!["preview.example.com"]);
+
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/domains/remove",
+                &ada,
+                Some(r#"{"domain":"app.echom.test"}"#),
+            )
+            .await
+            .status(),
+            StatusCode::NO_CONTENT
+        );
+        let bob = json(
+            call(
+                &app,
+                "POST",
+                "/api/login",
+                "",
+                Some(r#"{"login":"bob","password":"password1"}"#),
+            )
+            .await,
+        )
+        .await["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let bob_grants = json(call(&app, "GET", "/api/grants", &bob, None).await).await;
+        let bob_names: Vec<&str> = bob_grants["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|grant| grant["pattern"].as_str().unwrap())
+            .collect();
+        assert_eq!(bob_names, vec!["shop.example.com"]);
+
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/api/projects/{project_id}/members/remove"),
+                &ada,
+                Some(r#"{"user":"bob"}"#),
+            )
+            .await
+            .status(),
+            StatusCode::NO_CONTENT
+        );
+        let bob_grants = json(call(&app, "GET", "/api/grants", &bob, None).await).await;
+        assert!(bob_grants["grants"].as_array().unwrap().is_empty());
     }
 }

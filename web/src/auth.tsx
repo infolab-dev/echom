@@ -66,7 +66,7 @@ function Login({
         {mode === "register" ? (
           <>
             <Field name="name" label="Username" autoComplete="username" />
-            <Field name="email" label="Email" type="email" autoComplete="email" optional />
+            <Field name="email" label="Email (optional)" type="email" autoComplete="email" optional />
           </>
         ) : (
           <Field name="login" label="Username or email" autoComplete="username" />
@@ -119,7 +119,7 @@ function AccountForm({
   return (
     <form className="stack" onSubmit={onSubmit}>
       <Field name="name" label="Username" autoComplete="username" />
-      <Field name="email" label="Email" type="email" autoComplete="email" optional />
+      <Field name="email" label="Email (optional)" type="email" autoComplete="email" optional />
       <Field name="password" label="Password" type="password" autoComplete="new-password" minLength={8} />
       <ErrorText>{error}</ErrorText>
       <button className="primary full" type="submit">{submit}</button>

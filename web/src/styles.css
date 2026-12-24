@@ -85,6 +85,13 @@ input:focus, select:focus { border-color: var(--black); box-shadow: 0 0 0 3px rg
   height: auto;
 }
 .error { color: var(--red); font-size: 13px; font-weight: 500; }
+.wait { display: grid; justify-items: center; gap: 12px; color: var(--muted); }
+a.mono { color: inherit; }
+.table-wrap { overflow-x: auto; }
+.field.grow { flex: 1 1 180px; }
+.stack.tight { gap: 8px; }
+.assign { margin-top: 12px; max-width: 420px; }
+.hint a { color: var(--ink); font-weight: 600; }
 .notice {
   background: var(--green-bg);
   color: #0b6b34;
@@ -174,8 +181,10 @@ input:focus, select:focus { border-color: var(--black); box-shadow: 0 0 0 3px rg
   margin-bottom: 16px;
 }
 .panel h2 { font-size: 15px; margin-bottom: 12px; }
-.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.panel > .primary, .panel > .secondary { justify-self: start; width: auto; }
+.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: end; }
 .row input, .row select { min-width: 180px; }
+.row .field { min-width: 180px; }
 table { width: 100%; border-collapse: collapse; }
 th {
   text-align: left;
@@ -263,12 +272,26 @@ button:disabled { opacity: 0.55; }
 }
 
 @media (max-width: 860px) {
-  .shell { grid-template-columns: 1fr; }
-  .side { position: relative; height: auto; border-right: 0; border-bottom: 1px solid var(--line); }
-  .side nav { display: flex; gap: 4px; overflow: auto; }
+  .shell { grid-template-columns: minmax(0, 1fr); }
+  .side {
+    position: relative;
+    height: auto;
+    min-width: 0;
+    max-width: 100%;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .side-top { display: flex; justify-content: space-between; align-items: center; gap: 12px; min-width: 0; }
+  .side nav { display: flex; gap: 4px; overflow-x: auto; padding-bottom: 4px; min-width: 0; max-width: 100%; }
+  .nav { flex: 0 0 auto; }
   .nav-label, .domain { display: none; }
-  .side-foot { display: flex; align-items: center; gap: 12px; border-top: 0; }
+  .side-foot { display: flex; align-items: center; gap: 12px; border-top: 0; padding-top: 8px; }
   .role { margin: 0; }
-  .main { padding: 22px 16px 48px; }
+  .main { padding: 22px 16px 48px; min-width: 0; max-width: 100%; }
+  .page, .panel, .page-head, .guide { min-width: 0; max-width: 100%; }
+  .page-head p { overflow-wrap: anywhere; }
   .split, .banner { grid-template-columns: 1fr; display: grid; }
+  .cli { align-items: flex-start; min-width: 0; }
+  .cli code, .cli pre { overflow-wrap: anywhere; min-width: 0; }
+  .table-wrap { max-width: 100%; }
 }
