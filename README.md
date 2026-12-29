@@ -24,8 +24,8 @@ Developers need the `echom` client. A GitHub Release or Homebrew is enough. Buil
 Download the archive for this machine from [Releases](https://github.com/infolab-dev/echom/releases). The archive contains the `echom` client.
 
 ```sh
-tar -xzf echom-0.1.0-aarch64-apple-darwin.tar.gz
-install -m 755 echom-0.1.0-aarch64-apple-darwin/echom "$HOME/.local/bin/echom"
+tar -xzf echom-0.1.1-aarch64-apple-darwin.tar.gz
+install -m 755 echom-0.1.1-aarch64-apple-darwin/echom "$HOME/.local/bin/echom"
 ```
 
 Use `x86_64-apple-darwin` on an Intel Mac, and the matching Linux archive on Linux. `$HOME/.local/bin` must be on `PATH`.
@@ -50,7 +50,7 @@ cargo build --release
 
 ## Releasing
 
-A release is built only when the Release workflow is started by hand. In GitHub, open Actions, choose Release, and run the workflow with the version from `Cargo.toml`, such as `0.1.0`. The workflow builds only the `echom` client, creates the tag `v0.1.0`, and attaches archives for Apple silicon, Intel Mac, Linux x86_64, and Linux arm64, plus `SHA256SUMS`. The four targets build in parallel. It does not run on a push or on a tag. After a new release, update the version and checksums in the Homebrew tap.
+A push to `main` publishes a release when `Cargo.toml` has a version that is not tagged yet. Bump the workspace version, for example from `0.1.1` to `0.1.2`, and push. The workflow builds only the `echom` client, creates the tag `v0.1.2`, and attaches archives for Apple silicon, Intel Mac, Linux x86_64, and Linux arm64, plus `SHA256SUMS`. The four targets build in parallel. A push that leaves the version unchanged does not publish again. After a new release, update the version and checksums in the Homebrew tap.
 
 ## Quick start
 
