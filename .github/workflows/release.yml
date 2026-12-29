@@ -40,16 +40,12 @@ jobs:
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
-  build:
+  build-linux:
     needs: prepare
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: aarch64-apple-darwin
-            os: macos-latest
-          - target: x86_64-apple-darwin
-            os: macos-15-intel
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
           - target: aarch64-unknown-linux-gnu
@@ -70,8 +66,34 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
+  build-macos:
+    needs: prepare
+    # Intel runners have been available when Apple silicon runners stayed queued.
+    # The macOS SDK on that runner can link both Darwin targets.
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: build
+        run: |
+          set -eu
+          cargo build --release --target aarch64-apple-darwin -p echom-cli -p echom-server
+          cargo build --release --target x86_64-apple-darwin -p echom-cli -p echom-server
+      - name: pack
+        run: |
+          set -eu
+          scripts/pack-release.sh "${{ needs.prepare.outputs.version }}" aarch64-apple-darwin
+          scripts/pack-release.sh "${{ needs.prepare.outputs.version }}" x86_64-apple-darwin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: darwin
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
   publish:
-    needs: [prepare, build]
+    needs: [prepare, build-linux, build-macos]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v4

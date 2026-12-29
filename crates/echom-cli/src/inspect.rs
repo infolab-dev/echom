@@ -372,7 +372,7 @@ impl Session {
                 if self.request_pending.is_empty() {
                     return Step::NeedMore;
                 }
-                let data: Vec<u8> = self.request_pending.drain(..).collect();
+                let data = std::mem::take(&mut self.request_pending);
                 let done = self.request_chunks.push(
                     &data,
                     &mut self.request_body,
@@ -386,7 +386,7 @@ impl Session {
             }
             BodyKind::Close => {
                 if !self.request_pending.is_empty() {
-                    let data: Vec<u8> = self.request_pending.drain(..).collect();
+                    let data = std::mem::take(&mut self.request_pending);
                     append_capped(
                         &mut self.request_body,
                         &data,
@@ -480,7 +480,7 @@ impl Session {
                 if self.response_pending.is_empty() {
                     return Step::NeedMore;
                 }
-                let data: Vec<u8> = self.response_pending.drain(..).collect();
+                let data = std::mem::take(&mut self.response_pending);
                 let done = self.response_chunks.push(
                     &data,
                     &mut self.response_body,
@@ -497,7 +497,7 @@ impl Session {
                 if self.response_pending.is_empty() {
                     return Step::NeedMore;
                 }
-                let data: Vec<u8> = self.response_pending.drain(..).collect();
+                let data = std::mem::take(&mut self.response_pending);
                 append_capped(
                     &mut self.response_body,
                     &data,
