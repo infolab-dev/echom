@@ -11,6 +11,9 @@ on:
 permissions:
   contents: write
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   prepare:
     runs-on: ubuntu-22.04
@@ -40,7 +43,7 @@ jobs:
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
-  build-linux:
+  build:
     needs: prepare
     strategy:
       fail-fast: false
@@ -50,14 +53,23 @@ jobs:
             os: ubuntu-22.04
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04-arm
+          # Intel runners have been available when Apple silicon runners stayed queued.
+          # The macOS SDK on that runner can link both Darwin targets.
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+          - target: aarch64-apple-darwin
+            os: macos-15-intel
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
       - name: build
-        run: cargo build --release --target ${{ matrix.target }} -p echom-cli -p echom-server
+        run: cargo build --release --target ${{ matrix.target }} -p echom-cli
       - name: pack
         run: scripts/pack-release.sh "${{ needs.prepare.outputs.version }}" "${{ matrix.target }}"
       - uses: actions/upload-artifact@v4
@@ -66,34 +78,8 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
-  build-macos:
-    needs: prepare
-    # Intel runners have been available when Apple silicon runners stayed queued.
-    # The macOS SDK on that runner can link both Darwin targets.
-    runs-on: macos-15-intel
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - name: build
-        run: |
-          set -eu
-          cargo build --release --target aarch64-apple-darwin -p echom-cli -p echom-server
-          cargo build --release --target x86_64-apple-darwin -p echom-cli -p echom-server
-      - name: pack
-        run: |
-          set -eu
-          scripts/pack-release.sh "${{ needs.prepare.outputs.version }}" aarch64-apple-darwin
-          scripts/pack-release.sh "${{ needs.prepare.outputs.version }}" x86_64-apple-darwin
-      - uses: actions/upload-artifact@v4
-        with:
-          name: darwin
-          path: dist/*.tar.gz
-          if-no-files-found: error
-
   publish:
-    needs: [prepare, build-linux, build-macos]
+    needs: [prepare, build]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v4

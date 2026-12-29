@@ -21,7 +21,7 @@ Developers need the `echom` client. A GitHub Release or Homebrew is enough. Buil
 
 ### GitHub Release
 
-Download the archive for this machine from [Releases](https://github.com/infolab-dev/echom/releases). The archive contains `echom` and `echom-server`.
+Download the archive for this machine from [Releases](https://github.com/infolab-dev/echom/releases). The archive contains the `echom` client.
 
 ```sh
 tar -xzf echom-0.1.0-aarch64-apple-darwin.tar.gz
@@ -50,7 +50,7 @@ cargo build --release
 
 ## Releasing
 
-A release is built only when the Release workflow is started by hand. In GitHub, open Actions, choose Release, and run the workflow with the version from `Cargo.toml`, such as `0.1.0`. The workflow creates the tag `v0.1.0` and attaches archives for Apple silicon, Intel Mac, Linux x86_64, and Linux arm64, plus `SHA256SUMS`. It does not run on a push or on a tag. After a new release, update the version and checksums in the Homebrew tap.
+A release is built only when the Release workflow is started by hand. In GitHub, open Actions, choose Release, and run the workflow with the version from `Cargo.toml`, such as `0.1.0`. The workflow builds only the `echom` client, creates the tag `v0.1.0`, and attaches archives for Apple silicon, Intel Mac, Linux x86_64, and Linux arm64, plus `SHA256SUMS`. The four targets build in parallel. It does not run on a push or on a tag. After a new release, update the version and checksums in the Homebrew tap.
 
 ## Quick start
 

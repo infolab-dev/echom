@@ -1,5 +1,5 @@
 #!/bin/sh
-# Pack the client and server binaries for one release target.
+# Pack the echom client for one release target.
 set -eu
 
 version=$1
@@ -9,11 +9,11 @@ root="dist/${name}"
 bin_dir="target/${target}/release"
 
 mkdir -p "$root"
-cp "${bin_dir}/echom" "${bin_dir}/echom-server" "$root/"
+cp "${bin_dir}/echom" "$root/"
 cp LICENSE README.md "$root/"
 
 if [ "$(uname -s)" = Darwin ]; then
-  codesign -s - -f "${root}/echom" "${root}/echom-server"
+  codesign -s - -f "${root}/echom"
 fi
 
 tar -C dist -czf "dist/${name}.tar.gz" "$name"
